@@ -30,7 +30,7 @@ OMEGA_MAX = 4.0  # Limits steering velocity to prevent spinouts
 DIST_THRESHOLD = 0.40  # Distance defining if white is "far" from yellow (~0.35 is normal)
 
 # USER REQUIREMENT: Look strictly at the bottom 40% of the screen
-ROI_TOP = 0.60
+ROI_TOP = 0.85
 ROI_BOT = 1.00
 
 
