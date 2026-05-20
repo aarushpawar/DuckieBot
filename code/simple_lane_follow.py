@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 simple_lane_follow.py - A simplified, robust lane follower for Duckiebot DB21J.
-Focuses on the yellow line (attraction) and uses white lines for repulsion/direction.
+Follows the yellow center line while using white lines as boundaries.
 """
 
 import rospy
@@ -18,26 +18,42 @@ from sensor_msgs.msg import Range
 HOSTNAME = "nasavpns"
 KIN_PATH = f"/data/config/calibrations/kinematics/{HOSTNAME}.yaml"
 
-# HSV Thresholds (Tweak if lighting is very different)
-YELLOW_LOW = np.array([20, 100, 100])
-YELLOW_HIGH = np.array([35, 255, 255])
-WHITE_LOW = np.array([0, 0, 180])
-WHITE_HIGH = np.array([180, 50, 255])
+# HSV Thresholds — tweak S/V lower bounds if lighting is dim
+YELLOW_LOW  = np.array([18,  80,  80])
+YELLOW_HIGH = np.array([38, 255, 255])
+WHITE_LOW   = np.array([0,   0,  160])
+WHITE_HIGH  = np.array([180, 60, 255])
 
-TOF_DUCKIE_DIST = 0.25  # meters; tune 0.20–0.35
+# ToF obstacle detection
+TOF_STOP_DIST    = 0.25   # meters; stop if object closer than this
 DUCKIE_STOP_DURATION = 1.5
-DUCKIE_COOLDOWN = 3.0
+DUCKIE_COOLDOWN  = 3.0
 
-STOP_TAG_ID = 25
-STOP_DURATION = 2.0  # seconds stopped at sign
-TAG_COOLDOWN = 5.0  # ignore same stop sign briefly after stopping
+# April tag stop sign
+STOP_TAG_ID      = 25
+STOP_DURATION    = 2.0
+TAG_COOLDOWN     = 5.0
 
-# Control Params
-V_BASE = 0.15  # Base forward velocity
-K_P = 1.2  # Proportional gain for yellow centering
-K_REPEL = 0.5  # Repulsion strength from white lines
-ROI_TOP = 0.6  # Start of steering band (fraction of height)
-ROI_BOT = 0.9  # End of steering band
+# --- CONTROL PARAMS ---
+V_BASE  = 0.35    # Base forward velocity (was 0.15 — too slow)
+V_TURN  = 0.22    # Speed during white-only recovery turns
+OMEGA_MAX = 4.0   # Clamp steering output
+
+# Yellow line setpoint: we want yellow centroid at ~35% from left.
+# Yellow is the CENTER line, so it should appear on the left portion of our lane.
+YELLOW_SETPOINT = 0.35   # target x position (fraction of width)
+K_P_YELLOW = 6.5         # proportional gain on yellow error
+
+# White boundary: right white line should stay near right edge.
+# If it drifts inward (< WHITE_RIGHT_MIN), push left.
+WHITE_RIGHT_MIN = 0.65
+
+# ROI: use a taller band lower in the image for better close-range detection
+ROI_TOP = 0.45
+ROI_BOT = 0.85
+
+# Low-pass filter on omega to smooth jitter
+OMEGA_ALPHA = 0.55   # 0=no filtering, 1=full filtering (previous value)
 
 
 class SimpleLaneFollower:
@@ -45,199 +61,181 @@ class SimpleLaneFollower:
         rospy.init_node('simple_lane_follow', anonymous=True)
         self.kin = self.load_kinematics()
 
-        # Publishers & Subscribers
-        self.pub = rospy.Publisher(f"/{HOSTNAME}/wheels_driver_node/wheels_cmd", WheelsCmdStamped, queue_size=1)
-        self.sub = rospy.Subscriber(f"/{HOSTNAME}/camera_node/image/compressed", CompressedImage, self.cb_image,
-                                    queue_size=1, buff_size=2 ** 24)
-
-        self.tag_sub = rospy.Subscriber(f"/{HOSTNAME}/apriltag_detector_node/detections", AprilTagDetectionArray,
-                                        self.cb_tags, queue_size=1)
-
-        self.last_error = 0
-        self.stop_until = rospy.Time(0)
-        self.last_tag_stop_time = rospy.Time(0)
-
-        self.tof_range = None
-        self.duckie_stop_until = rospy.Time(0)
-
+        self.pub = rospy.Publisher(
+            f"/{HOSTNAME}/wheels_driver_node/wheels_cmd",
+            WheelsCmdStamped, queue_size=1)
+        self.sub = rospy.Subscriber(
+            f"/{HOSTNAME}/camera_node/image/compressed",
+            CompressedImage, self.cb_image,
+            queue_size=1, buff_size=2**24)
+        self.tag_sub = rospy.Subscriber(
+            f"/{HOSTNAME}/apriltag_detector_node/detections",
+            AprilTagDetectionArray, self.cb_tags, queue_size=1)
         self.tof_sub = rospy.Subscriber(
             f"/{HOSTNAME}/front_center_tof_driver_node/range",
-            Range,
-            self.cb_tof,
-            queue_size=1
-        )
-        self.last_duckie_stop_time = rospy.Time(0)
-        rospy.loginfo("Simple Lane Follower Initialized. Waiting for images...")
+            Range, self.cb_tof, queue_size=1)
 
+        self.omega_filtered    = 0.0
+        self.stop_until        = rospy.Time(0)
+        self.last_tag_stop     = rospy.Time(0)
+        self.tof_range         = None
+        self.duckie_stop_until = rospy.Time(0)
+        self.last_duckie_stop  = rospy.Time(0)
+
+        rospy.loginfo("Lane Follower ready — waiting for images...")
+
+    # ------------------------------------------------------------------
     def load_kinematics(self):
-        defaults = {"gain": 1.0, "trim": 0.0, "baseline": 0.1, "radius": 0.0318, "k": 27.0, "limit": 1.0}
+        defaults = {"gain": 1.0, "trim": 0.0, "baseline": 0.1,
+                    "radius": 0.0318, "k": 27.0, "limit": 1.0}
         if os.path.exists(KIN_PATH):
             with open(KIN_PATH, 'r') as f:
-                data = yaml.safe_load(f)
-                defaults.update(data)
+                defaults.update(yaml.safe_load(f))
         return defaults
 
     def steer(self, v, omega):
-        """Convert v, omega to wheel commands using Duckietown kinematics."""
-        # Simplified version of the standard kinematics node logic
         k = self.kin['k']
         r = self.kin['radius']
         b = self.kin['baseline']
         g = self.kin['gain']
         t = self.kin['trim']
 
-        # omega_l = (v - 0.5 * omega * b) / r
-        # omega_r = (v + 0.5 * omega * b) / r
-        # Duty cycles (approximate)
-        v_l = (v - 0.5 * omega * b) / (r * k)
-        v_r = (v + 0.5 * omega * b) / (r * k)
-
-        # Apply gain and trim
-        v_l *= (g - t)
-        v_r *= (g + t)
+        v_l = (v - 0.5 * omega * b) / (r * k) * (g - t)
+        v_r = (v + 0.5 * omega * b) / (r * k) * (g + t)
 
         msg = WheelsCmdStamped()
         msg.header.stamp = rospy.Time.now()
-        msg.vel_left = np.clip(v_l, -self.kin['limit'], self.kin['limit'])
-        msg.vel_right = np.clip(v_r, -self.kin['limit'], self.kin['limit'])
+        msg.vel_left  = float(np.clip(v_l, -self.kin['limit'], self.kin['limit']))
+        msg.vel_right = float(np.clip(v_r, -self.kin['limit'], self.kin['limit']))
         self.pub.publish(msg)
 
-    def get_line_stats(self, mask):
-        """Returns centroid_x (0-1) and slope if pixels exist, else (None, None)."""
+    # ------------------------------------------------------------------
+    def get_centroid_x(self, mask):
+        """Return centroid x as fraction [0,1], or None if no pixels."""
         pts = cv2.findNonZero(mask)
-        if pts is None:
-            return None, None
+        if pts is None or len(pts) < 15:   # raised min pixel threshold
+            return None
+        return float(np.mean(pts[:, 0, 0])) / mask.shape[1]
 
-        # Centroid
-        avg = np.mean(pts, axis=0)[0]
-        centroid_x = avg[0] / mask.shape[1]
-
-        # Slope (Regression)
-        if len(pts) > 10:
-            # x = my + c (since lines are mostly vertical)
-            [vx, vy, x, y] = cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01)
-            slope = vx / vy if vy != 0 else 999
-            return centroid_x, float(slope)
-
-        return centroid_x, 0.0
-
+    # ------------------------------------------------------------------
     def cb_tags(self, msg):
         now = rospy.Time.now()
-
-        # Already stopping or still in cooldown
         if now < self.stop_until:
             return
-
-        if (now - self.last_tag_stop_time).to_sec() < TAG_COOLDOWN:
+        if (now - self.last_tag_stop).to_sec() < TAG_COOLDOWN:
             return
-
-        for detection in msg.detections:
-            if detection.id[0] == STOP_TAG_ID:
-                self.stop_until = now + rospy.Duration(STOP_DURATION)
-                self.last_tag_stop_time = now
+        for det in msg.detections:
+            if det.id[0] == STOP_TAG_ID:
+                rospy.loginfo("Stop tag detected — stopping.")
+                self.stop_until    = now + rospy.Duration(STOP_DURATION)
+                self.last_tag_stop = now
                 break
 
     def cb_tof(self, msg):
         self.tof_range = msg.range
 
+    # ------------------------------------------------------------------
     def cb_image(self, msg):
-        # Decode and Resize
-        np_arr = np.frombuffer(msg.data, np.uint8)
-        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        h, w = img.shape[:2]
-        img = cv2.resize(img, (160, 120))
-        h, w = 120, 160
+        # Decode
+        img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
+        img = cv2.resize(img, (320, 240))
+        h, w = 240, 320
 
-        # Define ROI
+        # ROI
         y1, y2 = int(h * ROI_TOP), int(h * ROI_BOT)
         roi = img[y1:y2, :]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-        # Masks
-        mask_y = cv2.inRange(hsv, YELLOW_LOW, YELLOW_HIGH)
-        mask_w = cv2.inRange(hsv, WHITE_LOW, WHITE_HIGH)
+        mask_y = cv2.inRange(hsv, YELLOW_LOW,  YELLOW_HIGH)
+        mask_w = cv2.inRange(hsv, WHITE_LOW,   WHITE_HIGH)
 
-        # Get stats
-        y_center, y_slope = self.get_line_stats(mask_y)
-        w_center, w_slope = self.get_line_stats(mask_w)
+        # Morphological cleanup to reduce noise
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        mask_y = cv2.morphologyEx(mask_y, cv2.MORPH_OPEN,  kernel)
+        mask_w = cv2.morphologyEx(mask_w, cv2.MORPH_OPEN,  kernel)
 
+        y_cx = self.get_centroid_x(mask_y)
+        w_cx = self.get_centroid_x(mask_w)
+
+        # ---- Steering logic ----
         now = rospy.Time.now()
 
-        if self.tof_range is not None:
-            if self.tof_range < TOF_DUCKIE_DIST:
-                if (now - self.last_duckie_stop_time).to_sec() > DUCKIE_COOLDOWN:
-                    self.duckie_stop_until = now + rospy.Duration(DUCKIE_STOP_DURATION)
-                    self.last_duckie_stop_time = now
+        # ToF obstacle check
+        if self.tof_range is not None and self.tof_range < TOF_STOP_DIST:
+            if (now - self.last_duckie_stop).to_sec() > DUCKIE_COOLDOWN:
+                self.duckie_stop_until = now + rospy.Duration(DUCKIE_STOP_DURATION)
+                self.last_duckie_stop  = now
 
-        omega = 0
-        case = "LOST"
+        # Hard stops override everything
+        if now < self.stop_until or now < self.duckie_stop_until:
+            self.steer(0.0, 0.0)
+            tag = "STOP_TAG" if now < self.stop_until else "STOP_TOF"
+            self.draw_telemetry(tag, y_cx, w_cx, 0.0)
+            return
 
-        if y_center is not None:
-            # CASE 1: Follow Yellow
-            error = 0.5 - y_center  # Positive if yellow is to the left
-            omega = error * K_P * 5.0
-            case = "FOLLOW_YELLOW"
+        omega_raw = 0.0
+        case      = "LOST"
+        v         = 0.0
 
-            # Repulsion from white if it's too close
-            if w_center is not None:
-                if w_center < 0.3:  # White on left
-                    omega -= K_REPEL
-                elif w_center > 0.7:  # White on right
-                    omega += K_REPEL
+        if y_cx is not None:
+            # Primary: center on yellow line
+            # error > 0  → yellow is right of setpoint → turn left (negative omega)
+            # error < 0  → yellow is left  of setpoint → turn right (positive omega)
+            error     = YELLOW_SETPOINT - y_cx   # negative = yellow too far left
+            omega_raw = error * K_P_YELLOW        # steer toward setpoint
+            case      = "FOLLOW_YELLOW"
+            v         = V_BASE
 
-        elif w_center is not None:
-            # CASE 2: White line recovery
-            # Use slope to decide turn direction
-            # If slope > 0, line tilts right (top is right of bottom)
-            if w_slope > 0:
-                omega = -1.5  # Turn right
+            # Soft boundary: if right white line creeps inward, nudge left
+            if w_cx is not None and w_cx < WHITE_RIGHT_MIN:
+                nudge      = (WHITE_RIGHT_MIN - w_cx) * 3.0
+                omega_raw -= nudge   # push left (away from right wall)
+
+        elif w_cx is not None:
+            # Recovery: only white visible
+            # If white is on the right half → we're too far right → turn left
+            # If white is on the left  half → we're too far left  → turn right
+            if w_cx > 0.5:
+                omega_raw = -2.5   # turn left
             else:
-                omega = 1.5  # Turn left
+                omega_raw =  2.5   # turn right
             case = "WHITE_RECOVERY"
+            v    = V_TURN
 
         else:
-            # CASE 3: Blind
-            omega = 0
-            case = "STOPPED"
+            # Completely lost — crawl forward, no steer
+            omega_raw = 0.0
+            case      = "LOST"
+            v         = 0.08
 
-        # Adaptive speed: slow down in turns
-        v = V_BASE * (1.0 - abs(omega) * 0.2)
-        if case == "STOPPED":
-            v = 0
+        # Clamp and low-pass filter omega
+        omega_raw      = float(np.clip(omega_raw, -OMEGA_MAX, OMEGA_MAX))
+        self.omega_filtered = (OMEGA_ALPHA * self.omega_filtered
+                               + (1.0 - OMEGA_ALPHA) * omega_raw)
 
-        if rospy.Time.now() < self.stop_until:
-            v = 0
-            omega = 0
-            case = "STOP_TAG_TEMP"
+        # Reduce speed proportionally to turn sharpness
+        v *= max(0.4, 1.0 - 0.18 * abs(self.omega_filtered))
 
-        if now < self.duckie_stop_until:
-            v = 0
-            omega = 0
-            case = "STOP_TOF_OBJECT"
+        self.steer(v, self.omega_filtered)
+        self.draw_telemetry(case, y_cx, w_cx, self.omega_filtered)
 
-        self.steer(v, omega)
-        self.draw_telemetry(case, y_center, w_center, omega)
-
+    # ------------------------------------------------------------------
     def draw_telemetry(self, case, y, w, omega):
-        # Create an ASCII bar
-        width = 40
-        bar = [" "] * width
-        bar[width // 2] = "|"
+        width = 50
+        bar   = [" "] * width
+        bar[int(YELLOW_SETPOINT * (width - 1))] = "+"   # setpoint marker
 
         if y is not None:
-            idx = int(y * (width - 1))
-            bar[idx] = "Y"
+            bar[int(np.clip(y, 0, 1) * (width - 1))] = "Y"
         if w is not None:
-            idx = int(w * (width - 1))
-            bar[idx] = "W"
+            bar[int(np.clip(w, 0, 1) * (width - 1))] = "W"
 
-        bar_str = "".join(bar)
-        print(f"\r[{bar_str}] Case: {case:15} Omega: {omega:+.2f}", end="")
+        print(f"\r[{''.join(bar)}] {case:18} ω={omega:+.2f}", end="", flush=True)
 
 
 if __name__ == '__main__':
     try:
-        follower = SimpleLaneFollower()
+        SimpleLaneFollower()
         rospy.spin()
     except rospy.ROSInterruptException:
         pass
