@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
-simple_lane_follow.py - BARE BONES, STRIPPED DOWN LINE RIDER
-Focuses 100% on keeping the yellow dashed line in the dead center of the screen.
-All AprilTag and ToF code has been completely commented out to isolate tracking.
+simple_lane_follow.py - Isolated Lane Follower for Duckiebot DB21J.
+Implements specific yellow-centering and white-line distance avoidance logic.
 """
 
 import rospy
@@ -13,27 +12,29 @@ import os
 from sensor_msgs.msg import CompressedImage
 from duckietown_msgs.msg import WheelsCmdStamped
 
-# from apriltag_ros.msg import AprilTagDetectionArray  # COMMENTED OUT TO ISOLATE
-# from sensor_msgs.msg import Range                    # COMMENTED OUT TO ISOLATE
-
 # --- CONFIGURATION ---
 HOSTNAME = "nasavpns"
 KIN_PATH = f"/data/config/calibrations/kinematics/{HOSTNAME}.yaml"
 
-# Simple HSV thresholds
-YELLOW_LOW = np.array([15, 60, 60])
-YELLOW_HIGH = np.array([40, 255, 255])
-WHITE_LOW = np.array([0, 0, 150])
-WHITE_HIGH = np.array([180, 60, 255])
+# Robust HSV thresholds to prevent losing lines under track glare
+YELLOW_LOW = np.array([10, 50, 50])
+YELLOW_HIGH = np.array([45, 255, 255])
+WHITE_LOW = np.array([0, 0, 140])
+WHITE_HIGH = np.array([180, 70, 255])
 
-# --- CRITICAL CONTROL TUNING ---
-V_BASE = 0.55  # FAST BASE SPEED. Change this to 0.70+ if you want it even faster!
-K_YELLOW = 6.5  # How aggressively it snaps back to the center yellow line
-OMEGA_MAX = 4.5  # Maximum steering speed limit
+# --- CONTROL TUNING ---
+V_BASE = 0.60  # Base forward speed
+K_YELLOW = 6.5  # Strength of pull toward the center yellow line
+K_WHITE = 5.0  # Strength of push away from the white line
+OMEGA_MAX = 5.0  # Maximum steering speed limit
 
-# Camera view crop (0.0 is top of image, 1.0 is bottom)
-ROI_TOP = 0.60  # Look immediately in front of the wheels
-ROI_BOT = 0.85
+# Distance threshold defining if white line is "far" from yellow line
+# When perfectly centered, distance is normally ~0.35. If it exceeds 0.42, it's considered far.
+DIST_THRESHOLD = 0.42
+
+# SPECIFIC REQUIREMENT: Look strictly at the bottom 35% of the screen
+ROI_TOP = 0.65
+ROI_BOT = 1.00
 
 
 class SimpleLaneFollower:
@@ -41,19 +42,17 @@ class SimpleLaneFollower:
         rospy.init_node('simple_lane_follow', anonymous=True)
         self.kin = self.load_kinematics()
 
-        # ONLY ONE PUBLISHER AND ONE SUBSCRIBER (Pure Isolation)
         self.pub = rospy.Publisher(f"/{HOSTNAME}/wheels_driver_node/wheels_cmd", WheelsCmdStamped, queue_size=1)
         self.sub = rospy.Subscriber(f"/{HOSTNAME}/camera_node/image/compressed", CompressedImage, self.cb_image,
                                     queue_size=1, buff_size=2 ** 24)
 
-        # Track variables for live telemetry printout
         self.v_l_current = 0.0
         self.v_r_current = 0.0
 
-        rospy.loginfo("=" * 50)
-        rospy.loginfo(" STRIPPED DOWN LANE FOLLOWER INITIALIZED")
-        rospy.loginfo(f" Base Speed: {V_BASE} | Target: Yellow Center (0.50)")
-        rospy.loginfo("=" * 50)
+        rospy.loginfo("=" * 60)
+        rospy.loginfo(" CUSTOM GEOMETRY LANE FOLLOWER RUNNING")
+        rospy.loginfo(f" Looking at bottom {(ROI_BOT - ROI_TOP) * 100}% of screen.")
+        rospy.loginfo("=" * 60)
 
     def load_kinematics(self):
         defaults = {"gain": 1.0, "trim": 0.0, "baseline": 0.1, "radius": 0.0318, "k": 27.0, "limit": 1.0}
@@ -63,8 +62,6 @@ class SimpleLaneFollower:
         return defaults
 
     def steer(self, v, omega):
-        """Converts linear velocity (v) and angular velocity (omega) into motor inputs."""
-        # Standard Kinematics: Positive Omega = Turn LEFT | Negative Omega = Turn RIGHT
         k = self.kin['k']
         r = self.kin['radius']
         b = self.kin['baseline']
@@ -73,6 +70,11 @@ class SimpleLaneFollower:
 
         v_l = (v - 0.5 * omega * b) / (r * k) * (g - t)
         v_r = (v + 0.5 * omega * b) / (r * k) * (g + t)
+
+        # Prevent stalling out by enforcing a minimum wheel velocity command when moving
+        if v > 0.01:
+            if abs(v_l) < 0.22: v_l = np.sign(v_l) * 0.22 if v_l != 0 else 0.22
+            if abs(v_r) < 0.22: v_r = np.sign(v_r) * 0.22 if v_r != 0 else 0.22
 
         self.v_l_current = float(np.clip(v_l, -self.kin['limit'], self.kin['limit']))
         self.v_r_current = float(np.clip(v_r, -self.kin['limit'], self.kin['limit']))
@@ -84,88 +86,86 @@ class SimpleLaneFollower:
         self.pub.publish(msg)
 
     def get_centroid(self, mask):
-        """Finds the horizontal center of a colored mask (normalized 0.0 to 1.0)"""
         pts = cv2.findNonZero(mask)
-        if pts is None or len(pts) < 30:  # Ignore tiny specks of noise
+        if pts is None or len(pts) < 25:  # Filter out minor pixel specks
             return None
         return float(np.mean(pts[:, 0, 0])) / mask.shape[1]
 
     def cb_image(self, msg):
-        # 1. Decode image and resize to a lightweight processing size
         img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
         img = cv2.resize(img, (160, 120))
         h, w = 120, 160
 
-        # 2. Crop to our simple look-down Region of Interest
+        # Crop to the exact bottom region specified
         y1, y2 = int(h * ROI_TOP), int(h * ROI_BOT)
         roi = img[y1:y2, :]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-        # 3. Create simple color masks
         mask_y = cv2.inRange(hsv, YELLOW_LOW, YELLOW_HIGH)
         mask_w = cv2.inRange(hsv, WHITE_LOW, WHITE_HIGH)
 
-        # 4. Grab centers (0.0 = Far Left of screen, 1.0 = Far Right of screen)
         y_cx = self.get_centroid(mask_y)
         w_cx = self.get_centroid(mask_w)
 
         omega = 0.0
         v = V_BASE
         case = "LOST"
+        calculated_dist = 0.0
 
-        # 5. NO-FLUFF NAVIGATION LOGIC
+        # --- LOGIC IMPLEMENTATION ---
         if y_cx is not None:
-            # TARGET IS 0.50 (Dead Center of Screen)
-            # If yellow is right of center (e.g. 0.7), error is negative (-0.2) -> omega is negative -> turns RIGHT.
-            # If yellow is left of center (e.g. 0.3), error is positive (+0.2) -> omega is positive -> turns LEFT.
-            error = 0.50 - y_cx
-            omega = K_YELLOW * error
-            case = "RIDING_YELLOW"
+            # 1. Take center of yellow pixels and steer towards it (Target = 0.50)
+            error_y = 0.50 - y_cx
+            omega_y = K_YELLOW * error_y
+            omega = omega_y
+
+            if w_cx is not None:
+                calculated_dist = abs(w_cx - y_cx)
+
+                if calculated_dist > DIST_THRESHOLD:
+                    # 2. If it is FAR from the yellow line, turn AWAY from the white line
+                    # (w_cx - 0.5) generates +omega (turn Left) if white is on right, -omega (turn Right) if white is on left
+                    omega_w = K_WHITE * (w_cx - 0.50)
+                    omega = omega_y + omega_w
+                    case = "Y_CENTER_W_FAR"
+                else:
+                    # 3. If it is CLOSE to the yellow line, we are good (just use yellow tracking)
+                    case = "Y_CENTER_W_CLOSE"
+            else:
+                case = "Y_CENTER_ONLY"
 
         elif w_cx is not None:
-            # Fallback ONLY if the yellow dashed line is temporarily missing between gaps
-            if w_cx > 0.50:
-                omega = 2.5  # White line is on our right side -> steer LEFT away from it
-                case = "LOST_Y_AVOID_WHITE_R"
-            else:
-                omega = -2.5  # White line is on our left side -> steer RIGHT away from it
-                case = "LOST_Y_AVOID_WHITE_L"
-            v = V_BASE * 0.6  # Slow down slightly during blind recovery
+            # 4. If the yellow line isn't there, turn AWAY from the white line
+            omega = K_WHITE * (w_cx - 0.50)
+            case = "NO_YELLOW_W_AVOID"
+            v = V_BASE * 0.8  # Slight speed reduction for safety while searching for yellow
 
         else:
-            # Completely blind, maintain previous turn direction slowly to search
-            omega = 1.0 if self.v_l_current < self.v_r_current else -1.0
-            v = V_BASE * 0.4
+            # Complete blackout fallback: drift in a gentle circle rather than shutting down
+            omega = 1.5
+            v = 0.28
             case = "BLIND_SEARCH"
 
-        # 6. Clip steering to prevent wild over-corrections
+        # Clip steering limits
         omega = float(np.clip(omega, -OMEGA_MAX, OMEGA_MAX))
 
-        # 7. Apply a minor automatic speed choke *only* if making an extreme turn
-        v_final = v * max(0.5, 1.0 - 0.12 * abs(omega))
+        # Dynamic speed reduction during sharp angular corrections
+        v_final = max(0.25, v * (1.0 - 0.12 * abs(omega)))
 
-        # 8. Command the motors
         self.steer(v_final, omega)
+        self._print_debug(case, y_cx, w_cx, calculated_dist, omega, v_final)
 
-        # 9. Clear, high-information debug line (updates smoothly in terminal)
-        self._print_debug(case, y_cx, w_cx, omega, v_final)
-
-    def _print_debug(self, case, y_cx, w_cx, omega, v):
-        # Create an ASCII track visualizer
+    def _print_debug(self, case, y_cx, w_cx, dist, omega, v):
+        # Continuous ASCII visualizer feed
         width = 30
         bar = [" "] * width
-        bar[width // 2] = "+"  # This represents the dead center target
+        bar[width // 2] = "+"
 
-        if y_cx is not None:
-            bar[int(np.clip(y_cx, 0, 1) * (width - 1))] = "Y"
-        if w_cx is not None:
-            bar[int(np.clip(w_cx, 0, 1) * (width - 1))] = "W"
+        if y_cx is not None: bar[int(np.clip(y_cx, 0, 1) * (width - 1))] = "Y"
+        if w_cx is not None: bar[int(np.clip(w_cx, 0, 1) * (width - 1))] = "W"
 
-        track_view = "".join(bar)
-
-        # Output everything you requested straight to the screen
         print(
-            f"\r[{track_view}] Mode: {case:21} | See Yellow: {'YES' if y_cx is not None else 'NO '} | See White: {'YES' if w_cx is not None else 'NO '} | Omega: {omega:+.2f} | vL: {self.v_l_current:+.2f} vR: {self.v_r_current:+.2f} ",
+            f"\r[{'严格'.join(bar) if False else ''.join(bar)}] {case:18} | Y:{'Y' if y_cx else 'N'} W:{'Y' if w_cx else 'N'} | Dist:{dist:.2f} | Omega:{omega:+.2f} | vL:{self.v_l_current:+.2f} vR:{self.v_r_current:+.2f} ",
             end="", flush=True)
 
 
