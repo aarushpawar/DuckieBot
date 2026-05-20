@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-simple_lane_follow.py - A simplified, robust lane follower for Duckiebot DB21J.
-Follows the yellow center line while using white lines as boundaries.
+simple_lane_follow.py - Robust lane follower for Duckiebot DB21J.
+Uses yellow center line as primary, white right line as secondary,
+and blends both for stable straight + corner behavior.
 """
 
 import rospy
@@ -18,42 +19,54 @@ from sensor_msgs.msg import Range
 HOSTNAME = "nasavpns"
 KIN_PATH = f"/data/config/calibrations/kinematics/{HOSTNAME}.yaml"
 
-# HSV Thresholds — tweak S/V lower bounds if lighting is dim
-YELLOW_LOW  = np.array([18,  80,  80])
-YELLOW_HIGH = np.array([38, 255, 255])
-WHITE_LOW   = np.array([0,   0,  160])
+# HSV — loosened to catch yellow/white in varied lighting
+YELLOW_LOW  = np.array([15,  60,  60])
+YELLOW_HIGH = np.array([40, 255, 255])
+WHITE_LOW   = np.array([0,   0,  150])
 WHITE_HIGH  = np.array([180, 60, 255])
 
 # ToF obstacle detection
-TOF_STOP_DIST    = 0.25   # meters; stop if object closer than this
+TOF_STOP_DIST        = 0.25
 DUCKIE_STOP_DURATION = 1.5
-DUCKIE_COOLDOWN  = 3.0
+DUCKIE_COOLDOWN      = 3.0
 
 # April tag stop sign
-STOP_TAG_ID      = 25
-STOP_DURATION    = 2.0
-TAG_COOLDOWN     = 5.0
+STOP_TAG_ID  = 25
+STOP_DURATION = 2.0
+TAG_COOLDOWN  = 5.0
 
 # --- CONTROL PARAMS ---
-V_BASE  = 0.35    # Base forward velocity (was 0.15 — too slow)
-V_TURN  = 0.22    # Speed during white-only recovery turns
-OMEGA_MAX = 4.0   # Clamp steering output
+V_BASE    = 0.32     # Forward speed on straights
+V_TURN    = 0.20     # Speed during sharp turns / recovery
+OMEGA_MAX = 3.5      # Hard clamp on steering
 
-# Yellow line setpoint: we want yellow centroid at ~35% from left.
-# Yellow is the CENTER line, so it should appear on the left portion of our lane.
-YELLOW_SETPOINT = 0.35   # target x position (fraction of width)
-K_P_YELLOW = 6.5         # proportional gain on yellow error
+# Lane geometry targets
+# On a straight: yellow centroid sits ~30% from left, right white ~85% from left
+# We steer to maintain BOTH these targets simultaneously.
+YELLOW_TARGET     = 0.30   # where we want yellow centroid (fraction of width)
+WHITE_RIGHT_TARGET = 0.82  # where we want the right white centroid
 
-# White boundary: right white line should stay near right edge.
-# If it drifts inward (< WHITE_RIGHT_MIN), push left.
-WHITE_RIGHT_MIN = 0.65
+# Gains
+K_YELLOW = 5.0   # gain on yellow error
+K_WHITE  = 2.5   # gain on white error (secondary correction)
 
-# ROI: use a taller band lower in the image for better close-range detection
-ROI_TOP = 0.45
-ROI_BOT = 0.85
+# How much weight to give white vs yellow when both visible
+# 0.0 = pure yellow, 1.0 = pure white
+WHITE_BLEND = 0.30
 
-# Low-pass filter on omega to smooth jitter
-OMEGA_ALPHA = 0.55   # 0=no filtering, 1=full filtering (previous value)
+# Smoothing
+OMEGA_ALPHA = 0.50   # low-pass filter (higher = smoother but slower response)
+
+# ROI: use TWO horizontal bands
+# NEAR band: close to bot — good for straights
+# FAR band:  further ahead  — good for anticipating corners
+ROI_NEAR_TOP = 0.65
+ROI_NEAR_BOT = 0.90
+ROI_FAR_TOP  = 0.40
+ROI_FAR_BOT  = 0.65
+
+# How much to weight the far band in steering (0=near only, 1=far only)
+FAR_WEIGHT = 0.35
 
 
 class SimpleLaneFollower:
@@ -110,12 +123,32 @@ class SimpleLaneFollower:
         self.pub.publish(msg)
 
     # ------------------------------------------------------------------
-    def get_centroid_x(self, mask):
-        """Return centroid x as fraction [0,1], or None if no pixels."""
+    def get_centroid_x(self, mask, min_pixels=20):
+        """Return centroid x as fraction [0,1], or None if insufficient pixels."""
         pts = cv2.findNonZero(mask)
-        if pts is None or len(pts) < 15:   # raised min pixel threshold
+        if pts is None or len(pts) < min_pixels:
             return None
         return float(np.mean(pts[:, 0, 0])) / mask.shape[1]
+
+    def get_band_centroids(self, img, y_top_frac, y_bot_frac):
+        """Extract yellow and white centroids from a horizontal ROI band."""
+        h, w = img.shape[:2]
+        y1, y2 = int(h * y_top_frac), int(h * y_bot_frac)
+        roi = img[y1:y2, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+
+        mask_y = cv2.inRange(hsv, YELLOW_LOW,  YELLOW_HIGH)
+        mask_w = cv2.inRange(hsv, WHITE_LOW,   WHITE_HIGH)
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        mask_y = cv2.morphologyEx(mask_y, cv2.MORPH_OPEN, kernel)
+        mask_w = cv2.morphologyEx(mask_w, cv2.MORPH_OPEN, kernel)
+
+        # For white: only consider right half of image (ignore left white edge)
+        half = w // 2
+        mask_w[:, :half] = 0
+
+        return self.get_centroid_x(mask_y), self.get_centroid_x(mask_w)
 
     # ------------------------------------------------------------------
     def cb_tags(self, msg):
@@ -126,7 +159,7 @@ class SimpleLaneFollower:
             return
         for det in msg.detections:
             if det.id[0] == STOP_TAG_ID:
-                rospy.loginfo("Stop tag detected — stopping.")
+                rospy.loginfo("Stop tag — halting.")
                 self.stop_until    = now + rospy.Duration(STOP_DURATION)
                 self.last_tag_stop = now
                 break
@@ -136,101 +169,93 @@ class SimpleLaneFollower:
 
     # ------------------------------------------------------------------
     def cb_image(self, msg):
-        # Decode
         img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
         img = cv2.resize(img, (320, 240))
-        h, w = 240, 320
 
-        # ROI
-        y1, y2 = int(h * ROI_TOP), int(h * ROI_BOT)
-        roi = img[y1:y2, :]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-
-        mask_y = cv2.inRange(hsv, YELLOW_LOW,  YELLOW_HIGH)
-        mask_w = cv2.inRange(hsv, WHITE_LOW,   WHITE_HIGH)
-
-        # Morphological cleanup to reduce noise
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        mask_y = cv2.morphologyEx(mask_y, cv2.MORPH_OPEN,  kernel)
-        mask_w = cv2.morphologyEx(mask_w, cv2.MORPH_OPEN,  kernel)
-
-        y_cx = self.get_centroid_x(mask_y)
-        w_cx = self.get_centroid_x(mask_w)
-
-        # ---- Steering logic ----
+        # ToF check
         now = rospy.Time.now()
-
-        # ToF obstacle check
         if self.tof_range is not None and self.tof_range < TOF_STOP_DIST:
             if (now - self.last_duckie_stop).to_sec() > DUCKIE_COOLDOWN:
                 self.duckie_stop_until = now + rospy.Duration(DUCKIE_STOP_DURATION)
                 self.last_duckie_stop  = now
 
-        # Hard stops override everything
+        # Hard stops
         if now < self.stop_until or now < self.duckie_stop_until:
             self.steer(0.0, 0.0)
             tag = "STOP_TAG" if now < self.stop_until else "STOP_TOF"
-            self.draw_telemetry(tag, y_cx, w_cx, 0.0)
+            self.draw_telemetry(tag, None, None, 0.0)
             return
 
+        # Get centroids from near and far bands
+        y_near, w_near = self.get_band_centroids(img, ROI_NEAR_TOP, ROI_NEAR_BOT)
+        y_far,  w_far  = self.get_band_centroids(img, ROI_FAR_TOP,  ROI_FAR_BOT)
+
+        # Blend near and far (weighted average, ignore None)
+        y_cx = self._blend(y_near, y_far, FAR_WEIGHT)
+        w_cx = self._blend(w_near, w_far, FAR_WEIGHT)
+
+        # ---- Steering decision ----
         omega_raw = 0.0
+        v         = V_BASE
         case      = "LOST"
-        v         = 0.0
 
-        if y_cx is not None:
-            # Primary: center on yellow line
-            # error > 0  → yellow is right of setpoint → turn left (negative omega)
-            # error < 0  → yellow is left  of setpoint → turn right (positive omega)
-            error     = YELLOW_SETPOINT - y_cx   # negative = yellow too far left
-            omega_raw = error * K_P_YELLOW        # steer toward setpoint
-            case      = "FOLLOW_YELLOW"
-            v         = V_BASE
+        if y_cx is not None and w_cx is not None:
+            # Best case: both lines visible — blend corrections
+            y_err = YELLOW_TARGET     - y_cx   # +ve = yellow too far right → turn left
+            w_err = WHITE_RIGHT_TARGET - w_cx   # +ve = white too far left  → turn left
+            omega_raw = K_YELLOW * y_err * (1 - WHITE_BLEND) + K_WHITE * w_err * WHITE_BLEND
+            case  = "BOTH_LINES"
 
-            # Soft boundary: if right white line creeps inward, nudge left
-            if w_cx is not None and w_cx < WHITE_RIGHT_MIN:
-                nudge      = (WHITE_RIGHT_MIN - w_cx) * 3.0
-                omega_raw -= nudge   # push left (away from right wall)
+        elif y_cx is not None:
+            # Only yellow visible (common on straights with faded white)
+            y_err = YELLOW_TARGET - y_cx
+            omega_raw = K_YELLOW * y_err
+            case  = "YELLOW_ONLY"
 
         elif w_cx is not None:
-            # Recovery: only white visible
-            # If white is on the right half → we're too far right → turn left
-            # If white is on the left  half → we're too far left  → turn right
-            if w_cx > 0.5:
-                omega_raw = -2.5   # turn left
-            else:
-                omega_raw =  2.5   # turn right
-            case = "WHITE_RECOVERY"
-            v    = V_TURN
+            # Only right white line visible — maintain it near target
+            w_err = WHITE_RIGHT_TARGET - w_cx
+            omega_raw = K_WHITE * w_err * 1.5
+            v     = V_TURN
+            case  = "WHITE_ONLY"
 
         else:
-            # Completely lost — crawl forward, no steer
-            omega_raw = 0.0
+            # Completely lost — turn in last known direction slowly
+            omega_raw = np.sign(self.omega_filtered) * 1.5
+            v         = 0.10
             case      = "LOST"
-            v         = 0.08
 
-        # Clamp and low-pass filter omega
-        omega_raw      = float(np.clip(omega_raw, -OMEGA_MAX, OMEGA_MAX))
+        # Clamp, filter, speed scaling
+        omega_raw = float(np.clip(omega_raw, -OMEGA_MAX, OMEGA_MAX))
         self.omega_filtered = (OMEGA_ALPHA * self.omega_filtered
                                + (1.0 - OMEGA_ALPHA) * omega_raw)
 
-        # Reduce speed proportionally to turn sharpness
-        v *= max(0.4, 1.0 - 0.18 * abs(self.omega_filtered))
+        # Reduce speed in sharp turns
+        turn_factor = max(0.45, 1.0 - 0.20 * abs(self.omega_filtered))
+        v *= turn_factor
 
         self.steer(v, self.omega_filtered)
         self.draw_telemetry(case, y_cx, w_cx, self.omega_filtered)
 
     # ------------------------------------------------------------------
+    def _blend(self, near, far, far_weight):
+        """Weighted blend of two centroid values, handling None gracefully."""
+        if near is not None and far is not None:
+            return near * (1 - far_weight) + far * far_weight
+        return near if near is not None else far  # whichever exists
+
     def draw_telemetry(self, case, y, w, omega):
         width = 50
         bar   = [" "] * width
-        bar[int(YELLOW_SETPOINT * (width - 1))] = "+"   # setpoint marker
+        bar[int(YELLOW_TARGET      * (width - 1))] = "y"   # yellow target
+        bar[int(WHITE_RIGHT_TARGET * (width - 1))] = "w"   # white target
 
         if y is not None:
             bar[int(np.clip(y, 0, 1) * (width - 1))] = "Y"
         if w is not None:
             bar[int(np.clip(w, 0, 1) * (width - 1))] = "W"
 
-        print(f"\r[{''.join(bar)}] {case:18} ω={omega:+.2f}", end="", flush=True)
+        print(f"\r[{''.join(bar)}] {case:12} ω={omega:+.2f}", end="", flush=True)
 
 
 if __name__ == '__main__':
