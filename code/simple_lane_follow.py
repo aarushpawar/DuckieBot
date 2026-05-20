@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-simple_lane_follow.py - Isolated Lane Follower for Duckiebot DB21J.
-Implements specific yellow-centering and white-line distance avoidance logic.
+simple_lane_follow.py - STRIPPED DOWN, DIRECT LINE FOLLOWER
+Implements precise yellow-centering and white-line avoidance logic.
 """
 
 import rospy
@@ -16,24 +16,21 @@ from duckietown_msgs.msg import WheelsCmdStamped
 HOSTNAME = "nasavpns"
 KIN_PATH = f"/data/config/calibrations/kinematics/{HOSTNAME}.yaml"
 
-# Robust HSV thresholds to prevent losing lines under track glare
-YELLOW_LOW = np.array([10, 50, 50])
-YELLOW_HIGH = np.array([45, 255, 255])
-WHITE_LOW = np.array([0, 0, 140])
-WHITE_HIGH = np.array([180, 70, 255])
+# Clean HSV color thresholds for track lane markings
+YELLOW_LOW = np.array([14, 55, 55])
+YELLOW_HIGH = np.array([42, 255, 255])
+WHITE_LOW = np.array([0, 0, 150])
+WHITE_HIGH = np.array([180, 60, 255])
 
-# --- CONTROL TUNING ---
-V_BASE = 0.60  # Base forward speed
-K_YELLOW = 6.5  # Strength of pull toward the center yellow line
-K_WHITE = 5.0  # Strength of push away from the white line
-OMEGA_MAX = 5.0  # Maximum steering speed limit
+# --- SPEED & TUNING CONTROLS ---
+V_BASE = 0.50  # Clean, fast base velocity
+K_YELLOW = 6.5  # Power of steering towards the yellow line
+K_WHITE = 4.5  # Power of steering away from the white line
+OMEGA_MAX = 4.0  # Limits steering velocity to prevent spinouts
+DIST_THRESHOLD = 0.40  # Distance defining if white is "far" from yellow (~0.35 is normal)
 
-# Distance threshold defining if white line is "far" from yellow line
-# When perfectly centered, distance is normally ~0.35. If it exceeds 0.42, it's considered far.
-DIST_THRESHOLD = 0.42
-
-# SPECIFIC REQUIREMENT: Look strictly at the bottom 35% of the screen
-ROI_TOP = 0.65
+# USER REQUIREMENT: Look strictly at the bottom 40% of the screen
+ROI_TOP = 0.60
 ROI_BOT = 1.00
 
 
@@ -42,16 +39,18 @@ class SimpleLaneFollower:
         rospy.init_node('simple_lane_follow', anonymous=True)
         self.kin = self.load_kinematics()
 
+        # Pure isolation: One publisher, one subscriber
         self.pub = rospy.Publisher(f"/{HOSTNAME}/wheels_driver_node/wheels_cmd", WheelsCmdStamped, queue_size=1)
         self.sub = rospy.Subscriber(f"/{HOSTNAME}/camera_node/image/compressed", CompressedImage, self.cb_image,
                                     queue_size=1, buff_size=2 ** 24)
 
         self.v_l_current = 0.0
         self.v_r_current = 0.0
+        self.frame_count = 0
 
         rospy.loginfo("=" * 60)
-        rospy.loginfo(" CUSTOM GEOMETRY LANE FOLLOWER RUNNING")
-        rospy.loginfo(f" Looking at bottom {(ROI_BOT - ROI_TOP) * 100}% of screen.")
+        rospy.loginfo(" DIRECT WHEEL-DIFFERENTIAL LANE FOLLOWER RUNNING")
+        rospy.loginfo(f" Looking at the bottom {(ROI_BOT - ROI_TOP) * 100}% of the screen.")
         rospy.loginfo("=" * 60)
 
     def load_kinematics(self):
@@ -62,20 +61,18 @@ class SimpleLaneFollower:
         return defaults
 
     def steer(self, v, omega):
+        """Calculates wheel velocities. Positive Omega turns LEFT (Right wheel faster)."""
         k = self.kin['k']
         r = self.kin['radius']
         b = self.kin['baseline']
         g = self.kin['gain']
         t = self.kin['trim']
 
+        # Wheel formulas: Positive omega subtracts from left, adds to right -> Right goes faster -> Turns Left
         v_l = (v - 0.5 * omega * b) / (r * k) * (g - t)
         v_r = (v + 0.5 * omega * b) / (r * k) * (g + t)
 
-        # Prevent stalling out by enforcing a minimum wheel velocity command when moving
-        if v > 0.01:
-            if abs(v_l) < 0.22: v_l = np.sign(v_l) * 0.22 if v_l != 0 else 0.22
-            if abs(v_r) < 0.22: v_r = np.sign(v_r) * 0.22 if v_r != 0 else 0.22
-
+        # Apply clipping bounds
         self.v_l_current = float(np.clip(v_l, -self.kin['limit'], self.kin['limit']))
         self.v_r_current = float(np.clip(v_r, -self.kin['limit'], self.kin['limit']))
 
@@ -85,78 +82,86 @@ class SimpleLaneFollower:
         msg.vel_right = self.v_r_current
         self.pub.publish(msg)
 
-    def get_centroid(self, mask):
+    def get_centroid_x(self, mask, min_pixels=20):
+        """Finds the horizontal average of a line mask."""
         pts = cv2.findNonZero(mask)
-        if pts is None or len(pts) < 25:  # Filter out minor pixel specks
-            return None
-        return float(np.mean(pts[:, 0, 0])) / mask.shape[1]
+        if pts is None or len(pts) < min_pixels:
+            return None, 0
+        return float(np.mean(pts[:, 0, 0])) / mask.shape[1], len(pts)
 
     def cb_image(self, msg):
-        img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
-        img = cv2.resize(img, (160, 120))
-        h, w = 120, 160
+        self.frame_count += 1
 
-        # Crop to the exact bottom region specified
+        # 1. Decode frame and keep stable 320x240 resolution for accurate pixel counting
+        img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
+        img = cv2.resize(img, (320, 240))
+        h, w = 240, 320
+
+        # 2. Crop to the bottom 40% region of interest
         y1, y2 = int(h * ROI_TOP), int(h * ROI_BOT)
         roi = img[y1:y2, :]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
+        # 3. Filter colors
         mask_y = cv2.inRange(hsv, YELLOW_LOW, YELLOW_HIGH)
         mask_w = cv2.inRange(hsv, WHITE_LOW, WHITE_HIGH)
 
-        y_cx = self.get_centroid(mask_y)
-        w_cx = self.get_centroid(mask_w)
+        # Clean noise specks
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        mask_y = cv2.morphologyEx(mask_y, cv2.MORPH_OPEN, kernel)
+        mask_w = cv2.morphologyEx(mask_w, cv2.MORPH_OPEN, kernel)
+
+        # 4. Extract line centers (0.0 = Far Left, 1.0 = Far Right)
+        y_cx, y_px = self.get_centroid_x(mask_y)
+        w_cx, w_px = self.get_centroid_x(mask_w)
 
         omega = 0.0
         v = V_BASE
         case = "LOST"
-        calculated_dist = 0.0
+        track_dist = 0.0
 
-        # --- LOGIC IMPLEMENTATION ---
+        # 5. USER ROAD LOGIC PIPELINE
         if y_cx is not None:
-            # 1. Take center of yellow pixels and steer towards it (Target = 0.50)
+            # Rule: Take center of yellow pixels and steer towards it (Target = 0.50)
+            # If y_cx < 0.50 (yellow is on left), error_y is positive -> omega is positive -> Right wheel goes faster!
             error_y = 0.50 - y_cx
-            omega_y = K_YELLOW * error_y
-            omega = omega_y
+            omega = K_YELLOW * error_y
+            case = "Y_CENTER"
 
             if w_cx is not None:
-                calculated_dist = abs(w_cx - y_cx)
+                track_dist = abs(w_cx - y_cx)
 
-                if calculated_dist > DIST_THRESHOLD:
-                    # 2. If it is FAR from the yellow line, turn AWAY from the white line
-                    # (w_cx - 0.5) generates +omega (turn Left) if white is on right, -omega (turn Right) if white is on left
-                    omega_w = K_WHITE * (w_cx - 0.50)
-                    omega = omega_y + omega_w
+                if track_dist > DIST_THRESHOLD:
+                    # Rule: If it is far from yellow, turn away from the white line
+                    # White on right (w_cx > 0.5) -> error_w positive -> adds positive omega -> turns left (away from white)
+                    error_w = w_cx - 0.50
+                    omega += K_WHITE * error_w
                     case = "Y_CENTER_W_FAR"
                 else:
-                    # 3. If it is CLOSE to the yellow line, we are good (just use yellow tracking)
+                    # Rule: If it is close to the yellow line, we are good
                     case = "Y_CENTER_W_CLOSE"
-            else:
-                case = "Y_CENTER_ONLY"
 
         elif w_cx is not None:
-            # 4. If the yellow line isn't there, turn AWAY from the white line
-            omega = K_WHITE * (w_cx - 0.50)
+            # Rule: If yellow line isn't there, turn away from the white line
+            error_w = w_cx - 0.50
+            omega = K_WHITE * error_w
             case = "NO_YELLOW_W_AVOID"
-            v = V_BASE * 0.8  # Slight speed reduction for safety while searching for yellow
+            v = V_BASE * 0.8  # Safe speed reduction while recovering yellow
 
         else:
-            # Complete blackout fallback: drift in a gentle circle rather than shutting down
-            omega = 1.5
-            v = 0.28
-            case = "BLIND_SEARCH"
+            # Robust Fallback: Drive straight forward smoothly to find line instead of stalling/spinning
+            omega = 0.0
+            v = 0.30
+            case = "FORWARD_SEARCH"
 
-        # Clip steering limits
+        # 6. Clip steering and drive
         omega = float(np.clip(omega, -OMEGA_MAX, OMEGA_MAX))
+        self.steer(v, omega)
 
-        # Dynamic speed reduction during sharp angular corrections
-        v_final = max(0.25, v * (1.0 - 0.12 * abs(omega)))
+        # 7. Print continuous telemetry to the terminal
+        self._print_telemetry(case, y_cx, w_cx, track_dist, omega, v)
 
-        self.steer(v_final, omega)
-        self._print_debug(case, y_cx, w_cx, calculated_dist, omega, v_final)
-
-    def _print_debug(self, case, y_cx, w_cx, dist, omega, v):
-        # Continuous ASCII visualizer feed
+    def _print_telemetry(self, case, y_cx, w_cx, dist, omega, v):
         width = 30
         bar = [" "] * width
         bar[width // 2] = "+"
@@ -165,13 +170,13 @@ class SimpleLaneFollower:
         if w_cx is not None: bar[int(np.clip(w_cx, 0, 1) * (width - 1))] = "W"
 
         print(
-            f"\r[{'严格'.join(bar) if False else ''.join(bar)}] {case:18} | Y:{'Y' if y_cx else 'N'} W:{'Y' if w_cx else 'N'} | Dist:{dist:.2f} | Omega:{omega:+.2f} | vL:{self.v_l_current:+.2f} vR:{self.v_r_current:+.2f} ",
+            f"\r[{''.join(bar)}] Mode: {case:19} | Y_Cent: {y_cx if y_cx else 0.0:.2f} | W_Cent: {w_cx if w_cx else 0.0:.2f} | Dist: {dist:.2f} | Omega: {omega:+.2f} | vL: {self.v_l_current:+.2f} vR: {self.v_r_current:+.2f} ",
             end="", flush=True)
 
 
 if __name__ == '__main__':
     try:
-        follower = SimpleLaneFollower()
+        SimpleLaneFollower()
         rospy.spin()
     except rospy.ROSInterruptException:
         pass
