@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-simple_lane_follow.py - Robust lane follower for Duckiebot DB21J.
-Strategy: keep yellow line centered. Never touch white lines.
+simple_lane_follow.py - HIGH SPEED lane follower for Duckiebot DB21J.
+Strategy: Lock onto the yellow dashed line perfectly. Ignore white lines
+unless completely lost.
 """
 
 import rospy
@@ -25,8 +26,9 @@ WHITE_LOW = np.array([0, 0, 150])
 WHITE_HIGH = np.array([180, 60, 255])
 
 # ToF obstacle detection
-TOF_STOP_DIST = 0.25
-DUCKIE_STOP_DURATION = 1.5
+TOF_STOP_DIST = 0.15  # Lowered to prevent reading the floor when pitching forward
+TOF_MIN_DIST = 0.05  # Lower bound to ignore 0.0 hardware ghosts
+DUCKIE_STOP_DURATION = 1.0
 DUCKIE_COOLDOWN = 3.0
 
 # April tag stop sign
@@ -35,17 +37,13 @@ STOP_DURATION = 2.0
 TAG_COOLDOWN = 5.0
 
 # --- CONTROL PARAMS ---
-V_BASE = 0.32
-V_TURN = 0.20
-OMEGA_MAX = 3.5
+V_BASE = 0.65  # BOOSTED SPEED (was 0.32)
+V_TURN = 0.40  # Faster cornering recovery
+OMEGA_MAX = 5.0  # Increased max steering to handle the higher speeds
 
 # Yellow target: center of image (0.5 = perfectly centered)
 YELLOW_TARGET = 0.50
-K_YELLOW = 5.5  # proportional gain on yellow centering error
-
-# White line emergency avoidance
-WHITE_MARGIN = 0.25  # if white appears in inner 25% from either side, it's too close
-K_WHITE_AVOID = 4.0  # how hard to push away from white
+K_YELLOW = 7.0  # Higher proportional gain for a tighter lock on the line
 
 # ROI bands — heavily biased toward close range
 ROI_NEAR_TOP = 0.72
@@ -53,7 +51,7 @@ ROI_NEAR_BOT = 0.92
 ROI_FAR_TOP = 0.52
 ROI_FAR_BOT = 0.72
 
-FAR_WEIGHT = 0.15
+FAR_WEIGHT = 0.03  # Drastically reduced to prevent early turning
 
 # Smoothing
 OMEGA_ALPHA = 0.45
@@ -94,8 +92,9 @@ class SimpleLaneFollower:
         self.v_r_current = 0.0
 
         rospy.loginfo("=" * 60)
-        rospy.loginfo("Lane Follower starting up")
-        rospy.loginfo(f"  Yellow target:  {YELLOW_TARGET} (centered)")
+        rospy.loginfo("Lane Follower HIGH SPEED Mode initialized")
+        rospy.loginfo(f"  Yellow target:  {YELLOW_TARGET} (Strictly Centered)")
+        rospy.loginfo(f"  V_BASE={V_BASE}  K_YELLOW={K_YELLOW}")
         rospy.loginfo("=" * 60)
 
     def load_kinematics(self):
@@ -172,8 +171,8 @@ class SimpleLaneFollower:
 
         now = rospy.Time.now()
 
-        # ToF trigger - ADDED > 0.02 CHECK TO FILTER DEAD/GHOST SENSOR READINGS
-        if self.tof_range is not None and 0.02 < self.tof_range < TOF_STOP_DIST:
+        # Tightened ToF trigger to ignore the floor when driving fast
+        if self.tof_range is not None and TOF_MIN_DIST < self.tof_range < TOF_STOP_DIST:
             if (now - self.last_duckie_stop).to_sec() > DUCKIE_COOLDOWN:
                 self.duckie_stop_until = now + rospy.Duration(DUCKIE_STOP_DURATION)
                 self.last_duckie_stop = now
@@ -197,35 +196,26 @@ class SimpleLaneFollower:
         v = V_BASE
         case = "LOST"
 
+        # --- PURE YELLOW LINE TRACKING ---
         if y_cx is not None:
             # +ve error = yellow right of center -> turn right -> negative omega
             y_err = YELLOW_TARGET - y_cx
             omega_y = -K_YELLOW * y_err
             omega_raw = omega_y
-            case = "FOLLOW_YELLOW"
+            case = "RIDING_YELLOW"
             v = V_BASE
 
-            # --- FIXED INVERTED SIGNS FOR WHITE AVOIDANCE ---
-            if w_cx is not None:
-                if w_cx < WHITE_MARGIN:
-                    # White on far left -> turn right -> negative omega
-                    omega_w = -K_WHITE_AVOID * (WHITE_MARGIN - w_cx)
-                    omega_raw += omega_w
-                    case = "AVOID_WHITE_LEFT"
-                elif w_cx > (1.0 - WHITE_MARGIN):
-                    # White on far right -> turn left -> positive omega
-                    omega_w = K_WHITE_AVOID * (w_cx - (1.0 - WHITE_MARGIN))
-                    omega_raw += omega_w
-                    case = "AVOID_WHITE_RIGHT"
+            # Note: White line logic completely removed here. It will ignore white
+            # entirely as long as it has a lock on the yellow line.
 
+        # --- FALLBACK WHITE LINE RECOVERY ---
         elif w_cx is not None:
-            # --- FIXED INVERTED SIGNS FOR WHITE RECOVERY ---
             if w_cx < 0.5:
-                omega_raw = -2.0  # white on left -> turn right -> negative
-                case = "RECOVER_WHITE_LEFT"
+                omega_raw = -2.5  # white on left -> turn hard right
+                case = "RECOVER_WHITE_L"
             else:
-                omega_raw = 2.0  # white on right -> turn left -> positive
-                case = "RECOVER_WHITE_RIGHT"
+                omega_raw = 2.5  # white on right -> turn hard left
+                case = "RECOVER_WHITE_R"
             v = V_TURN
 
         else:
@@ -237,7 +227,7 @@ class SimpleLaneFollower:
         self.omega_filtered = (OMEGA_ALPHA * self.omega_filtered
                                + (1.0 - OMEGA_ALPHA) * omega_raw)
 
-        v *= max(0.45, 1.0 - 0.18 * abs(self.omega_filtered))
+        v *= max(0.40, 1.0 - 0.15 * abs(self.omega_filtered))
         self.steer(v, self.omega_filtered)
 
         self._print_telemetry(case, y_cx, y_near_px + (y_far_px or 0),
@@ -262,9 +252,8 @@ class SimpleLaneFollower:
         if w_cx is not None:
             bar[int(np.clip(w_cx, 0, 1) * (w - 1))] = "W"
 
-        # Expand the live print line for all requested debug values
         print(
-            f"\r[{''.join(bar)}] {case:19} | Y:{'YES' if y_cx is not None else 'NO '} W:{'YES' if w_cx is not None else 'NO '} | α:{OMEGA_ALPHA:.2f} | Rawω:{omega_raw:+.2f} Filtω:{omega_filt:+.2f} | vL:{self.v_l_current:+.2f} vR:{self.v_r_current:+.2f}   ",
+            f"\r[{''.join(bar)}] {case:15} | Y:{'YES' if y_cx is not None else 'NO '} W:{'YES' if w_cx is not None else 'NO '} | α:{OMEGA_ALPHA:.2f} | Rawω:{omega_raw:+.2f} Filtω:{omega_filt:+.2f} | vL:{self.v_l_current:+.2f} vR:{self.v_r_current:+.2f}   ",
             end="", flush=True)
 
         if self.frame_count % DEBUG_EVERY_N == 0:
@@ -275,9 +264,7 @@ class SimpleLaneFollower:
                 f"\n--- Frame {self.frame_count} ---\n"
                 f"  Case       : {case}\n"
                 f"  Yellow cx  : {y_str}  (target={YELLOW_TARGET})\n"
-                f"  White  cx  : {w_str}\n"
-                f"  omega_y    : {omega_y:+.3f}\n"
-                f"  omega_w    : {omega_w:+.3f}\n"
+                f"  White  cx  : {w_str}  (ignored if Y=YES)\n"
                 f"  omega_raw  : {omega_raw:+.3f}  |  omega_filt : {omega_filt:+.3f}\n"
                 f"  v_left     : {self.v_l_current:+.3f}  |  v_right    : {self.v_r_current:+.3f}\n"
                 f"  ToF range  : {tof_str}\n"
