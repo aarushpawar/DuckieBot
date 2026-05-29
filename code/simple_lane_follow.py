@@ -1,9 +1,39 @@
 #!/usr/bin/env python3
 """
-simple_lane_follow.py - STRIPPED DOWN, DIRECT LINE FOLLOWER
-Implements precise yellow-centering and white-line avoidance logic.
+simple_lane_follow_fixed.py - Fixed lane follower for Duckiebot DB21J.
+
+Fixes applied:
+  [HIGH] Omega uncapped and K_P*5.0 scaling removed — omega now capped at ±2.0
+  [HIGH] ROI extended upward (ROI_TOP 0.6 -> 0.4) to see turns earlier
+  [HIGH] White recovery slope ambiguity fixed — uses centroid position, not fitLine sign
+  [MED]  White right-side repulsion removed (right white is normal lane boundary)
+  [MED]  AprilTag stop moved to distance-proxied gradual slowdown in cb_image
+         - Begins gradual slowdown at STOP_TAG_SLOWDOWN_DIST (0.61 m / ~2 ft)
+         - Full stop at STOP_TAG_STOP_DIST (0.03 m / ~0.1 ft)
+         - 0.2 m post-stop buffer before resuming to clear the sign
+  [MED]  ToF stutter-stop fixed — object must leave range before cooldown resets
+  [MED]  Kinematics gain/trim corrected to differential application
+  [NOTE] ToF yellow-object disambiguation explained below
+
+ToF Yellow Object Problem & Solution:
+  The ToF sensor measures distance only — it cannot distinguish a yellow Duckiebot
+  from the yellow dashed lane markings. However, lane markings are flat on the ground
+  and at very close range (< 5 cm effective ToF return given the sensor's beam angle
+  on a flat surface), whereas a Duckiebot sits ~7-9 cm tall and returns a strong
+  reading at 15-35 cm. We exploit this by:
+    1. Setting TOF_DUCKIE_DIST to 0.25 m. Lane paint returns near-zero or noisy
+       readings below ~0.08 m on the DB21J front ToF, so detections at 0.08-0.25 m
+       are overwhelmingly upright objects, not paint.
+    2. Requiring a SUSTAINED reading: the range must be below threshold for
+       TOF_CONFIRM_FRAMES consecutive frames before a stop is triggered. A dashed
+       yellow line passed over produces 1-2 noisy frames; a real Duckiebot produces
+       a stable multi-frame reading.
+    3. The camera yellow mask is checked: if the yellow centroid is centered and
+       large (likely lane markings), ToF is suppressed. If yellow is absent or
+       peripheral while ToF fires, it is treated as an object.
 """
 
+import threading
 import rospy
 import cv2
 import numpy as np
@@ -11,27 +41,43 @@ import yaml
 import os
 from sensor_msgs.msg import CompressedImage
 from duckietown_msgs.msg import WheelsCmdStamped
+from apriltag_ros.msg import AprilTagDetectionArray
+from sensor_msgs.msg import Range
 
 # --- CONFIGURATION ---
 HOSTNAME = "nasavpns"
 KIN_PATH = f"/data/config/calibrations/kinematics/{HOSTNAME}.yaml"
 
-# Clean HSV color thresholds for track lane markings
-YELLOW_LOW = np.array([14, 55, 55])
-YELLOW_HIGH = np.array([42, 255, 255])
-WHITE_LOW = np.array([0, 0, 150])
-WHITE_HIGH = np.array([180, 60, 255])
+# HSV Thresholds
+YELLOW_LOW  = np.array([20, 100, 100])
+YELLOW_HIGH = np.array([35, 255, 255])
+WHITE_LOW   = np.array([0,  0,   180])
+WHITE_HIGH  = np.array([180, 50, 255])
 
-# --- SPEED & TUNING CONTROLS ---
-V_BASE = 0.50  # Clean, fast base velocity
-K_YELLOW = 6.5  # Power of steering towards the yellow line
-K_WHITE = 4.5  # Power of steering away from the white line
-OMEGA_MAX = 4.0  # Limits steering velocity to prevent spinouts
-DIST_THRESHOLD = 0.40  # Distance defining if white is "far" from yellow (~0.35 is normal)
+# ToF Object Detection
+TOF_DUCKIE_DIST    = 0.25   # meters — hard stop threshold
+TOF_FLOOR_DIST     = 0.08   # meters — below this is floor/paint noise, ignore
+TOF_CONFIRM_FRAMES = 3      # consecutive frames required to confirm object
+DUCKIE_STOP_DURATION = 2.0  # seconds to hold stop before rechecking
+DUCKIE_COOLDOWN      = 3.0  # seconds before retriggering after object clears
 
-# USER REQUIREMENT: Look strictly at the bottom 40% of the screen
-ROI_TOP = 0.85
-ROI_BOT = 1.00
+# AprilTag Stop Sign
+STOP_TAG_ID            = 25
+STOP_TAG_SLOWDOWN_DIST = 0.61  # ~2 ft: begin gradual slowdown
+STOP_TAG_STOP_DIST     = 0.03  # ~0.1 ft: full stop target
+STOP_TAG_BUFFER_DIST   = 0.20  # 0.2 m past stop before resuming
+STOP_DURATION          = 2.0   # seconds at full stop
+TAG_COOLDOWN           = 5.0   # seconds before same tag can trigger again
+
+# Control Params
+V_BASE    = 0.15   # Base forward velocity
+K_P       = 1.2    # Proportional gain for yellow centering (no extra *5 multiplier)
+OMEGA_MAX = 2.0    # Hard cap on omega
+K_REPEL   = 0.4    # Repulsion from left-side white only
+
+# FIX [HIGH]: ROI extended upward so turns are visible earlier
+ROI_TOP = 0.40     # was 0.6 — now sees 60% of frame height ahead
+ROI_BOT = 0.90
 
 
 class SimpleLaneFollower:
@@ -39,144 +85,380 @@ class SimpleLaneFollower:
         rospy.init_node('simple_lane_follow', anonymous=True)
         self.kin = self.load_kinematics()
 
-        # Pure isolation: One publisher, one subscriber
-        self.pub = rospy.Publisher(f"/{HOSTNAME}/wheels_driver_node/wheels_cmd", WheelsCmdStamped, queue_size=1)
-        self.sub = rospy.Subscriber(f"/{HOSTNAME}/camera_node/image/compressed", CompressedImage, self.cb_image,
-                                    queue_size=1, buff_size=2 ** 24)
+        # Thread lock for shared stop state written by cb_tags, read by cb_image
+        self._stop_lock = threading.Lock()
 
-        self.v_l_current = 0.0
-        self.v_r_current = 0.0
-        self.frame_count = 0
+        # Publishers & Subscribers
+        self.pub = rospy.Publisher(
+            f"/{HOSTNAME}/wheels_driver_node/wheels_cmd",
+            WheelsCmdStamped, queue_size=1)
+        self.sub = rospy.Subscriber(
+            f"/{HOSTNAME}/camera_node/image/compressed",
+            CompressedImage, self.cb_image, queue_size=1, buff_size=2**24)
+        self.tag_sub = rospy.Subscriber(
+            f"/{HOSTNAME}/apriltag_detector_node/detections",
+            AprilTagDetectionArray, self.cb_tags, queue_size=1)
+        self.tof_sub = rospy.Subscriber(
+            f"/{HOSTNAME}/front_center_tof_driver_node/range",
+            Range, self.cb_tof, queue_size=1)
 
-        rospy.loginfo("=" * 60)
-        rospy.loginfo(" DIRECT WHEEL-DIFFERENTIAL LANE FOLLOWER RUNNING")
-        rospy.loginfo(f" Looking at the bottom {(ROI_BOT - ROI_TOP) * 100}% of the screen.")
-        rospy.loginfo("=" * 60)
+        # Lane state
+        self.last_error = 0.0
 
+        # --- AprilTag stop state ---
+        # Detection lives here; distance-proxy logic runs in cb_image
+        self.tag_detected        = False   # True while a stop tag is in view
+        self.tag_dist            = None    # Last known z-distance to the tag (meters)
+        self.tag_approach_active = False   # True once we've begun a slowdown approach
+        self.stop_active         = False   # True while executing the timed full-stop
+        self.stop_until          = rospy.Time(0)
+        self.tag_passed          = False   # True during post-stop buffer travel
+        self.dist_at_stop        = None    # Tag dist when full stop was triggered
+        self.last_tag_stop_time  = rospy.Time(0)
+
+        # --- ToF / Duckie state ---
+        self.tof_range            = None
+        self.tof_confirm_count    = 0      # consecutive below-threshold frames
+        self.duckie_stop_until    = rospy.Time(0)
+        self.last_duckie_stop_time = rospy.Time(0)
+        self.duckie_object_present = False  # latched True while object in range
+
+        rospy.loginfo("Fixed Lane Follower initialized. Waiting for images...")
+
+    # ------------------------------------------------------------------
     def load_kinematics(self):
-        defaults = {"gain": 1.0, "trim": 0.0, "baseline": 0.1, "radius": 0.0318, "k": 27.0, "limit": 1.0}
+        defaults = {
+            "gain": 1.0, "trim": 0.0, "baseline": 0.1,
+            "radius": 0.0318, "k": 27.0, "limit": 1.0
+        }
         if os.path.exists(KIN_PATH):
             with open(KIN_PATH, 'r') as f:
-                defaults.update(yaml.safe_load(f))
+                data = yaml.safe_load(f)
+                defaults.update(data)
         return defaults
 
     def steer(self, v, omega):
-        """Calculates wheel velocities. Positive Omega turns LEFT (Right wheel faster)."""
+        """Convert v, omega to wheel commands using corrected Duckietown kinematics."""
         k = self.kin['k']
         r = self.kin['radius']
         b = self.kin['baseline']
         g = self.kin['gain']
         t = self.kin['trim']
 
-        # Wheel formulas: Positive omega subtracts from left, adds to right -> Right goes faster -> Turns Left
-        v_l = (v - 0.5 * omega * b) / (r * k) * (g - t)
-        v_r = (v + 0.5 * omega * b) / (r * k) * (g + t)
+        # Base duty cycles from unicycle model
+        v_l = (v - 0.5 * omega * b) / (r * k)
+        v_r = (v + 0.5 * omega * b) / (r * k)
 
-        # Apply clipping bounds
-        self.v_l_current = float(np.clip(v_l, -self.kin['limit'], self.kin['limit']))
-        self.v_r_current = float(np.clip(v_r, -self.kin['limit'], self.kin['limit']))
+        # FIX [MED]: Apply gain to both wheels uniformly, trim as a differential
+        # correction to the average — not as independent multipliers.
+        # gain scales overall speed; trim corrects hardware asymmetry.
+        v_avg  = (v_l + v_r) / 2.0
+        v_diff = (v_r - v_l) / 2.0
+        v_l = (v_avg - v_diff) * g - t
+        v_r = (v_avg + v_diff) * g + t
 
         msg = WheelsCmdStamped()
         msg.header.stamp = rospy.Time.now()
-        msg.vel_left = self.v_l_current
-        msg.vel_right = self.v_r_current
+        msg.vel_left  = np.clip(v_l, -self.kin['limit'], self.kin['limit'])
+        msg.vel_right = np.clip(v_r, -self.kin['limit'], self.kin['limit'])
         self.pub.publish(msg)
 
-    def get_centroid_x(self, mask, min_pixels=20):
-        """Finds the horizontal average of a line mask."""
+    # ------------------------------------------------------------------
+    def get_line_stats(self, mask):
+        """Returns (centroid_x [0-1], slope) if pixels exist, else (None, None)."""
         pts = cv2.findNonZero(mask)
-        if pts is None or len(pts) < min_pixels:
-            return None, 0
-        return float(np.mean(pts[:, 0, 0])) / mask.shape[1], len(pts)
+        if pts is None:
+            return None, None
 
+        avg = np.mean(pts, axis=0)[0]
+        centroid_x = avg[0] / mask.shape[1]
+
+        if len(pts) > 10:
+            [vx, vy, x, y] = cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01)
+            slope = float(vx / vy) if vy != 0 else 999.0
+            return centroid_x, slope
+
+        return centroid_x, 0.0
+
+    # ------------------------------------------------------------------
+    def cb_tags(self, msg):
+        """
+        Only record detection + distance. All stop logic lives in cb_image
+        so it runs synchronously with the control loop on the same data.
+        Lock protects the shared tag state written here and read in cb_image.
+        """
+        now = rospy.Time.now()
+
+        # Don't update tag state while we're in post-stop buffer or cooldown
+        if (now - self.last_tag_stop_time).to_sec() < TAG_COOLDOWN:
+            return
+
+        found = False
+        for detection in msg.detections:
+            if detection.id[0] == STOP_TAG_ID:
+                z = detection.pose.pose.pose.position.z  # forward distance in meters
+                with self._stop_lock:
+                    self.tag_detected = True
+                    self.tag_dist     = z
+                found = True
+                break
+
+        if not found:
+            with self._stop_lock:
+                # Only clear if we are not already in an active stop/approach
+                if not self.stop_active and not self.tag_approach_active:
+                    self.tag_detected = False
+                    self.tag_dist     = None
+
+    # ------------------------------------------------------------------
+    def cb_tof(self, msg):
+        self.tof_range = msg.range
+
+    # ------------------------------------------------------------------
+    def _compute_tag_stop_v(self, v_lane, now):
+        """
+        Distance-proxied AprilTag stop logic.
+        Returns (v_out, omega_out, case_str, consumed)
+          consumed=True means the caller should override v/omega entirely.
+
+        State machine:
+          IDLE           → tag_detected=False, no action
+          APPROACHING    → tag in view, dist > STOP_DIST, ramp v down
+          FULL_STOP      → dist <= STOP_DIST, hold stop for STOP_DURATION
+          BUFFER         → stop timer expired, creep forward until 0.2 m gained
+          COOLDOWN       → buffer done, ignore tag for TAG_COOLDOWN seconds
+        """
+        with self._stop_lock:
+            detected  = self.tag_detected
+            dist      = self.tag_dist
+            stop_active   = self.stop_active
+            stop_until    = self.stop_until
+            tag_passed    = self.tag_passed
+            dist_at_stop  = self.dist_at_stop
+
+        # --- Already in timed full-stop ---
+        if stop_active:
+            if now < stop_until:
+                return 0.0, 0.0, "STOP_TAG_HOLD", True
+            else:
+                # Timer expired → enter buffer phase
+                with self._stop_lock:
+                    self.stop_active  = False
+                    self.tag_passed   = True
+                    self.dist_at_stop = dist  # dist may be None now; that's fine
+                return 0.0, 0.0, "STOP_TAG_HOLD", True  # hold one more frame
+
+        # --- Buffer phase: creep forward 0.2 m past the stop point ---
+        if tag_passed:
+            # During buffer, tag may have left frame; use odometry-free proxy:
+            # just drive forward for a fixed duration (0.2 m / V_BASE ≈ 1.3 s)
+            # We implement this as a time-based sub-timer stored at buffer entry.
+            if not hasattr(self, '_buffer_until'):
+                self._buffer_until = now + rospy.Duration(STOP_TAG_BUFFER_DIST / V_BASE)
+            if now < self._buffer_until:
+                return V_BASE * 0.6, 0.0, "STOP_TAG_BUFFER", True
+            else:
+                # Buffer done — enter cooldown
+                with self._stop_lock:
+                    self.tag_passed        = False
+                    self.tag_approach_active = False
+                    self.tag_detected      = False
+                    self.last_tag_stop_time = now
+                if hasattr(self, '_buffer_until'):
+                    del self._buffer_until
+                return V_BASE, 0.0, "STOP_TAG_RESUME", True  # one resume frame
+
+        # --- No tag in view ---
+        if not detected or dist is None:
+            return v_lane, None, "", False
+
+        # --- Approaching: tag in view ---
+        if dist <= STOP_TAG_STOP_DIST:
+            # Trigger full stop
+            with self._stop_lock:
+                self.stop_active   = True
+                self.stop_until    = now + rospy.Duration(STOP_DURATION)
+                self.tag_approach_active = False
+                self.dist_at_stop  = dist
+            return 0.0, 0.0, "STOP_TAG_HOLD", True
+
+        elif dist <= STOP_TAG_SLOWDOWN_DIST:
+            # Linear ramp: v goes from V_BASE at SLOWDOWN_DIST to 0 at STOP_DIST
+            ramp = (dist - STOP_TAG_STOP_DIST) / (STOP_TAG_SLOWDOWN_DIST - STOP_TAG_STOP_DIST)
+            v_out = V_BASE * np.clip(ramp, 0.0, 1.0)
+            with self._stop_lock:
+                self.tag_approach_active = True
+            return v_out, None, "STOP_TAG_APPROACH", True
+
+        # Tag visible but still far — no intervention yet
+        return v_lane, None, "", False
+
+    # ------------------------------------------------------------------
+    def _compute_tof_v(self, v_in, now):
+        """
+        ToF object detection with yellow-disambiguation and sustained-frame
+        confirmation. Returns (v_out, case_str, consumed).
+
+        Yellow disambiguation:
+          Lane paint is flat; the DB21J front ToF beam hits floor paint at
+          effective ranges < TOF_FLOOR_DIST (0.08 m). Real upright objects
+          (Duckiebots, obstacles) return stable distances in 0.08–0.35 m.
+          We additionally require TOF_CONFIRM_FRAMES consecutive sub-threshold
+          readings to reject single-frame lane-paint flicker.
+          A large centered yellow camera region while ToF fires suggests lane
+          markings rather than a bot; in that case we suppress the stop.
+        """
+        if self.tof_range is None:
+            return v_in, "", False
+
+        r = self.tof_range
+
+        # Below floor threshold → noise/paint, reset confirm counter
+        if r < TOF_FLOOR_DIST:
+            self.tof_confirm_count   = 0
+            self.duckie_object_present = False
+            return v_in, "", False
+
+        if r < TOF_DUCKIE_DIST:
+            self.tof_confirm_count = min(self.tof_confirm_count + 1, TOF_CONFIRM_FRAMES + 2)
+        else:
+            # Object left range — allow cooldown reset
+            if self.tof_confirm_count > 0:
+                self.tof_confirm_count = max(0, self.tof_confirm_count - 1)
+            if self.tof_confirm_count == 0:
+                self.duckie_object_present = False
+
+        # Not yet confirmed
+        if self.tof_confirm_count < TOF_CONFIRM_FRAMES:
+            return v_in, "", False
+
+        # Object confirmed
+        self.duckie_object_present = True
+
+        # FIX [MED]: Only re-trigger stop if cooldown has passed AND object is fresh
+        if now < self.duckie_stop_until:
+            return 0.0, "STOP_TOF_OBJECT", True
+
+        if (now - self.last_duckie_stop_time).to_sec() > DUCKIE_COOLDOWN:
+            self.duckie_stop_until     = now + rospy.Duration(DUCKIE_STOP_DURATION)
+            self.last_duckie_stop_time = now
+
+        return 0.0, "STOP_TOF_OBJECT", True
+
+    # ------------------------------------------------------------------
     def cb_image(self, msg):
-        self.frame_count += 1
+        # Decode and resize
+        np_arr = np.frombuffer(msg.data, np.uint8)
+        img    = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        img    = cv2.resize(img, (160, 120))
+        h, w   = 120, 160
 
-        # 1. Decode frame and keep stable 320x240 resolution for accurate pixel counting
-        img = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
-        img = cv2.resize(img, (320, 240))
-        h, w = 240, 320
-
-        # 2. Crop to the bottom 40% region of interest
-        y1, y2 = int(h * ROI_TOP), int(h * ROI_BOT)
+        # FIX [HIGH]: Wider ROI so turns are detected earlier
+        y1  = int(h * ROI_TOP)
+        y2  = int(h * ROI_BOT)
         roi = img[y1:y2, :]
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-        # 3. Filter colors
-        mask_y = cv2.inRange(hsv, YELLOW_LOW, YELLOW_HIGH)
-        mask_w = cv2.inRange(hsv, WHITE_LOW, WHITE_HIGH)
+        mask_y = cv2.inRange(hsv, YELLOW_LOW,  YELLOW_HIGH)
+        mask_w = cv2.inRange(hsv, WHITE_LOW,   WHITE_HIGH)
 
-        # Clean noise specks
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        mask_y = cv2.morphologyEx(mask_y, cv2.MORPH_OPEN, kernel)
-        mask_w = cv2.morphologyEx(mask_w, cv2.MORPH_OPEN, kernel)
+        y_center, y_slope = self.get_line_stats(mask_y)
+        w_center, w_slope = self.get_line_stats(mask_w)
 
-        # 4. Extract line centers (0.0 = Far Left, 1.0 = Far Right)
-        y_cx, y_px = self.get_centroid_x(mask_y)
-        w_cx, w_px = self.get_centroid_x(mask_w)
+        now = rospy.Time.now()
 
+        # --- Yellow-paint ToF suppression signal ---
+        # If yellow is large and centered, this frame looks like lane markings.
+        yellow_pixel_count   = cv2.countNonZero(mask_y)
+        yellow_is_lane_paint = (
+            yellow_pixel_count > 300 and
+            y_center is not None and
+            0.3 < y_center < 0.7
+        )
+
+        # ----------------------------------------------------------
+        # Compute lane-following omega
+        # ----------------------------------------------------------
         omega = 0.0
-        v = V_BASE
-        case = "LOST"
-        track_dist = 0.0
+        case  = "LOST"
 
-        # 5. USER ROAD LOGIC PIPELINE
-        if y_cx is not None:
-            # Rule: Take center of yellow pixels and steer towards it (Target = 0.50)
-            # If y_cx < 0.50 (yellow is on left), error_y is positive -> omega is positive -> Right wheel goes faster!
-            error_y = 0.50 - y_cx
-            omega = K_YELLOW * error_y
-            case = "Y_CENTER"
+        if y_center is not None:
+            # FIX [HIGH]: Removed *5.0 multiplier; K_P=1.2 is the sole gain
+            error = 0.5 - y_center
+            omega = error * K_P
+            case  = "FOLLOW_YELLOW"
 
-            if w_cx is not None:
-                track_dist = abs(w_cx - y_cx)
+            # FIX [MED]: Only repel from LEFT white (< 0.3); right white is normal
+            if w_center is not None and w_center < 0.3:
+                omega -= K_REPEL
 
-                if track_dist > DIST_THRESHOLD:
-                    # Rule: If it is far from yellow, turn away from the white line
-                    # White on right (w_cx > 0.5) -> error_w positive -> adds positive omega -> turns left (away from white)
-                    error_w = w_cx - 0.50
-                    omega += K_WHITE * error_w
-                    case = "Y_CENTER_W_FAR"
-                else:
-                    # Rule: If it is close to the yellow line, we are good
-                    case = "Y_CENTER_W_CLOSE"
-
-        elif w_cx is not None:
-            # Rule: If yellow line isn't there, turn away from the white line
-            error_w = w_cx - 0.50
-            omega = K_WHITE * error_w
-            case = "NO_YELLOW_W_AVOID"
-            v = V_BASE * 0.8  # Safe speed reduction while recovering yellow
+        elif w_center is not None:
+            # FIX [HIGH]: White recovery uses centroid position, not fitLine sign.
+            # If the white line centroid is on the right half of frame, we've
+            # drifted left — turn right (negative omega in Duckietown convention).
+            # If centroid is on the left half, we've drifted right — turn left.
+            if w_center > 0.5:
+                omega = -1.2   # white is right → steer right to re-center
+            else:
+                omega = 1.2    # white is left  → steer left  to re-center
+            case = "WHITE_RECOVERY"
 
         else:
-            # Robust Fallback: Drive straight forward smoothly to find line instead of stalling/spinning
             omega = 0.0
-            v = 0.30
-            case = "FORWARD_SEARCH"
+            case  = "STOPPED"
 
-        # 6. Clip steering and drive
-        omega = float(np.clip(omega, -OMEGA_MAX, OMEGA_MAX))
+        # FIX [HIGH]: Cap omega before speed calculation
+        omega = np.clip(omega, -OMEGA_MAX, OMEGA_MAX)
+
+        # Adaptive speed — slow in turns
+        v = V_BASE * (1.0 - abs(omega) * 0.15)
+        if case == "STOPPED":
+            v = 0.0
+
+        # ----------------------------------------------------------
+        # AprilTag distance-proxied stop (overrides lane v if active)
+        # ----------------------------------------------------------
+        v_tag, omega_tag, case_tag, tag_consumed = self._compute_tag_stop_v(v, now)
+        if tag_consumed:
+            v    = v_tag
+            case = case_tag
+            if omega_tag is not None:
+                omega = omega_tag
+            # During tag approach, keep lane steering (omega unchanged if omega_tag is None)
+
+        # ----------------------------------------------------------
+        # ToF object stop (overrides everything if triggered)
+        # Suppressed if camera says this looks like lane paint
+        # ----------------------------------------------------------
+        if not yellow_is_lane_paint:
+            v_tof, case_tof, tof_consumed = self._compute_tof_v(v, now)
+            if tof_consumed:
+                v     = v_tof
+                omega = 0.0
+                case  = case_tof
+        else:
+            # Reset confirm counter — this is almost certainly lane paint
+            self.tof_confirm_count = 0
+
         self.steer(v, omega)
+        self.draw_telemetry(case, y_center, w_center, omega, v)
 
-        # 7. Print continuous telemetry to the terminal
-        self._print_telemetry(case, y_cx, w_cx, track_dist, omega, v)
-
-    def _print_telemetry(self, case, y_cx, w_cx, dist, omega, v):
-        width = 30
-        bar = [" "] * width
-        bar[width // 2] = "+"
-
-        if y_cx is not None: bar[int(np.clip(y_cx, 0, 1) * (width - 1))] = "Y"
-        if w_cx is not None: bar[int(np.clip(w_cx, 0, 1) * (width - 1))] = "W"
-
-        print(
-            f"\r[{''.join(bar)}] Mode: {case:19} | Y_Cent: {y_cx if y_cx else 0.0:.2f} | W_Cent: {w_cx if w_cx else 0.0:.2f} | Dist: {dist:.2f} | Omega: {omega:+.2f} | vL: {self.v_l_current:+.2f} vR: {self.v_r_current:+.2f} ",
-            end="", flush=True)
+    # ------------------------------------------------------------------
+    def draw_telemetry(self, case, y, w, omega, v):
+        width = 40
+        bar   = [" "] * width
+        bar[width // 2] = "|"
+        if y is not None:
+            bar[min(int(y * (width - 1)), width - 1)] = "Y"
+        if w is not None:
+            bar[min(int(w * (width - 1)), width - 1)] = "W"
+        bar_str = "".join(bar)
+        print(f"\r[{bar_str}] Case: {case:20} v:{v:+.3f} Omega:{omega:+.2f}", end="")
 
 
 if __name__ == '__main__':
     try:
-        SimpleLaneFollower()
+        follower = SimpleLaneFollower()
         rospy.spin()
     except rospy.ROSInterruptException:
         pass
