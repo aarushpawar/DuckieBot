@@ -18,8 +18,10 @@ YELLOW_LOW  = np.array([25,  80, 100])
 YELLOW_HIGH = np.array([40, 255, 255])
 
 # Fixed total speed split between left and right wheels
-SPEED = 0.35   # each wheel gets up to this value
-K_P   = 0.6    # how aggressively to redistribute speed between wheels
+SPEED      = 0.65   # base speed for both wheels
+K_P        = 0.5    # how aggressively to redistribute speed between wheels
+LEFT_TRIM  = -0.05  # negative = slow left wheel down to compensate stronger left motor
+                    # tune this: if still drifting right, make more negative (-0.08, -0.10...)
 
 pub = None
 
@@ -27,8 +29,8 @@ pub = None
 def drive(left, right):
     msg = WheelsCmdStamped()
     msg.header.stamp = rospy.Time.now()
-    msg.vel_left  = float(np.clip(left,  0.0, SPEED))
-    msg.vel_right = float(np.clip(right, 0.0, SPEED))
+    msg.vel_left  = float(np.clip(left  + LEFT_TRIM, 0.1, 1.0))
+    msg.vel_right = float(np.clip(right,             0.1, 1.0))
     pub.publish(msg)
 
 
