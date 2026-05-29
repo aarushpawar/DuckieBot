@@ -398,9 +398,9 @@ class SimpleLaneFollower:
             # drifted left — turn right (negative omega in Duckietown convention).
             # If centroid is on the left half, we've drifted right — turn left.
             if w_center > 0.5:
-                omega = -1.2   # white is right → steer right to re-center
+                omega = 1.2   # white is right → steer right to re-center
             else:
-                omega = 1.2    # white is left  → steer left  to re-center
+                omega = -1.2    # white is left  → steer left  to re-center
             case = "WHITE_RECOVERY"
 
         else:
