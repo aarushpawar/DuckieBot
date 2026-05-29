@@ -393,27 +393,31 @@ class SimpleLaneFollower:
                 omega -= K_REPEL
 
         elif w_center is not None:
-            # FIX [HIGH]: White recovery uses centroid position, not fitLine sign.
-            # If the white line centroid is on the right half of frame, we've
-            # drifted left — turn right (negative omega in Duckietown convention).
-            # If centroid is on the left half, we've drifted right — turn left.
+            # White recovery: steer AWAY from whichever edge is visible.
+            # In Duckietown the right edge is the solid white boundary.
+            # If w_center > 0.5 → right white line is dominant → we are
+            # drifting right → steer LEFT (positive omega = left in Duckietown).
+            # If w_center < 0.5 → left/oncoming white is dominant → we are
+            # drifting left → steer RIGHT (negative omega).
             if w_center > 0.5:
-                omega = 1.2   # white is right → steer right to re-center
+                omega = 1.2    # white is right → steer LEFT away from boundary
             else:
-                omega = -1.2    # white is left  → steer left  to re-center
+                omega = -1.2   # white is left  → steer RIGHT away from boundary
             case = "WHITE_RECOVERY"
 
         else:
-            omega = 0.0
-            case  = "STOPPED"
+            # No lines at all — slow creep with gentle left spin to search.
+            # Left bias matches Duckietown convention (yellow is to your left).
+            omega = 0.5
+            case  = "SEARCHING"
 
         # FIX [HIGH]: Cap omega before speed calculation
         omega = np.clip(omega, -OMEGA_MAX, OMEGA_MAX)
 
-        # Adaptive speed — slow in turns
+        # Adaptive speed — slow in turns, crawl while searching
         v = V_BASE * (1.0 - abs(omega) * 0.15)
-        if case == "STOPPED":
-            v = 0.0
+        if case == "SEARCHING":
+            v = V_BASE * 0.4   # crawl forward while spinning to find lines
 
         # ----------------------------------------------------------
         # AprilTag distance-proxied stop (overrides lane v if active)
