@@ -106,7 +106,9 @@ class SimpleLaneFollower:
                     "radius": 0.0318, "k": 27.0, "limit": 1.0}
         if os.path.exists(KIN_PATH):
             with open(KIN_PATH) as f:
-                defaults.update(yaml.safe_load(f))
+                loaded = yaml.safe_load(f)
+                if isinstance(loaded, dict):
+                    defaults.update(loaded)
         return defaults
 
     def _steer(self, v, omega):
@@ -172,16 +174,19 @@ class SimpleLaneFollower:
     # Lane center fusion
     # ------------------------------------------------------------------
 
-    def _compute_lane_center(self, yellow_x, right_white_x):
+    def _compute_lane_center(self, yellow_x, right_white_x, both_fresh=False):
         """
         Returns (lane_center [0-1] or None, case_str).
-        Updates self.lane_half_w adaptively when both lines are freshly visible.
+        lane_half_w is only updated when both_fresh=True (both detected this frame).
+        Crossed detection (right_white_x <= yellow_x) falls through to YELLOW_ONLY.
         """
         if yellow_x is not None and right_white_x is not None:
-            if right_white_x > yellow_x:   # sanity check — avoid crossed detection
-                self.lane_half_w = float(np.clip(
-                    (right_white_x - yellow_x) / 2.0, 0.05, 0.40))
-            return (yellow_x + right_white_x) / 2.0, "BOTH"
+            if right_white_x > yellow_x:
+                if both_fresh:
+                    self.lane_half_w = float(np.clip(
+                        (right_white_x - yellow_x) / 2.0, 0.05, 0.40))
+                return (yellow_x + right_white_x) / 2.0, "BOTH"
+            # Crossed: right_white is actually the left line — treat as yellow-only
 
         if yellow_x is not None:
             return yellow_x + self.lane_half_w, "YELLOW_ONLY"
@@ -232,9 +237,11 @@ class SimpleLaneFollower:
                              if self.right_white_age < DECAY_FRAMES else None)
 
         # Lane center + control
-        lane_center, case = self._compute_lane_center(yellow_x, right_white_x)
+        both_fresh = (detected_yellow is not None and detected_rw is not None)
+        lane_center, case = self._compute_lane_center(yellow_x, right_white_x, both_fresh)
 
         if lane_center is not None:
+            lane_center = float(np.clip(lane_center, 0.0, 1.0))
             # error > 0 → lane is left of target → turn left (+omega) → correct
             omega = K_LANE * (LANE_TARGET - lane_center)
         else:
@@ -298,7 +305,7 @@ class SimpleLaneFollower:
 
         # P1 — raw frame + ROI box
         p1 = img.copy()
-        cv2.rectangle(p1, (0, y1), (159, int(120 * ROI_BOT)), (0, 255, 0), 1)
+        cv2.rectangle(p1, (0, y1), (159, int(120 * ROI_BOT) - 1), (0, 255, 0), 1)
         p1 = cell(p1)
         caption(p1, "RAW + ROI")
 
