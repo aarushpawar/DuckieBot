@@ -128,9 +128,31 @@ Supports Windows + WSL2 (auto-prepends `wsl` to `dts` commands).
 - Plain `rospy` node, no DTROS lifecycle
 - Robot hostname **hardcoded** to `"nasavpns"` — must be changed to use on a different robot
 - Publishes `WheelsCmdStamped` to `/{HOSTNAME}/wheels_driver_node/wheels_cmd` (manual kinematics)
-- Yellow target: 0.5 normalized X (center), K_P=1.2
 - Reads kinematics calibration from `/data/config/calibrations/kinematics/{HOSTNAME}.yaml`
 - Prints ASCII progress bar telemetry to console (no ROS logging)
+
+**Track layout**: LEFT solid white | CENTER dotted yellow | RIGHT solid white. Bot drives in the right lane.
+
+**Detection pipeline**:
+- Input: compressed image resized to 160×120
+- ROI: lower 55–90% of frame height (in HSV), rows 66–108
+- Yellow line: HSV hue 20–35°, S>100, V>100; min 50 px; morphological OPEN (3×3)
+- Right white line: full white mask (S<40, V>180); `connectedComponentsWithStats` isolates the rightmost blob; blobs with centroid-x < 0.35 are discarded as the left boundary
+- Morphological denoising: 3×3 MORPH_OPEN on both masks
+
+**Control**:
+- Lane center = midpoint of yellow centroid and right-white centroid
+- `omega = K_LANE * (0.5 - lane_center)` (+omega = left turn)
+- `K_LANE = 2.5`, `V_BASE = 0.15 m/s`
+- Adaptive speed: `v = max(0.35×V_BASE, V_BASE×(1 − |omega|×0.18))`
+- Edge cases: YELLOW_ONLY / WHITE_ONLY (use `lane_half_w` estimate), LOST (slow right spin)
+- Last-known positions decay after 20 frames (~0.7s); `lane_half_w` updated adaptively, clamped 0.05–0.40
+
+**6-panel debug dashboard** (Flask, port 8765 — requires `-p 8765:8765` in docker run):
+- `GET /` → browser page with live MJPEG stream
+- `GET /stream` → multipart MJPEG (~20 fps)
+- Panels: RAW+ROI | YELLOW MASK | RIGHT WHITE MASK | LANE LINES | CORRIDOR | STEERING ARROW
+- Access: `http://nasavpns.local:8765/`
 
 ## Key topics
 
