@@ -25,7 +25,7 @@ DuckieBot/
 ├── duckie_launcher.py               # HTTP proxy (port 8766) for browser-based build/run UI
 ├── duckie_control.html              # Browser UI for duckie_launcher.py
 ├── code/
-│   ├── simple_lane_follow.py        # Standalone (non-DTROS) lane follower; hostname hardcoded to "nasavpns"
+│   ├── simple_lane_follow.py        # Standalone (non-DTROS) lane follower with configurable hostname
 │   └── reference.md
 ├── packages/
 │   ├── shape_driver/                # DTROS shape-driving node (circle/straight/stop)
@@ -126,7 +126,8 @@ Supports Windows + WSL2 (auto-prepends `wsl` to `dts` commands).
 ### `code/simple_lane_follow.py` — standalone lane follower (not containerized)
 
 - Plain `rospy` node, no DTROS lifecycle
-- Robot hostname **hardcoded** to `"nasavpns"` — must be changed to use on a different robot
+- Hostname precedence is `--hostname`, then a nonempty `DUCKIE_HOSTNAME`, then `nasavpns`. Use the short robot name without `.local`.
+- Subscribes to `/{HOSTNAME}/camera_node/image/compressed`
 - Publishes `WheelsCmdStamped` to `/{HOSTNAME}/wheels_driver_node/wheels_cmd` (manual kinematics)
 - Reads kinematics calibration from `/data/config/calibrations/kinematics/{HOSTNAME}.yaml`
 - Prints ASCII progress bar telemetry to console (no ROS logging)
@@ -152,7 +153,7 @@ Supports Windows + WSL2 (auto-prepends `wsl` to `dts` commands).
 - `GET /` → browser page with live MJPEG stream
 - `GET /stream` → multipart MJPEG (~20 fps)
 - Panels: RAW+ROI | YELLOW MASK | RIGHT WHITE MASK | LANE LINES | CORRIDOR | STEERING ARROW
-- Access: `http://nasavpns.local:8765/`
+- Access: `http://HOSTNAME.local:8765/` using the selected hostname
 
 ## Key topics
 

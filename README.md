@@ -50,6 +50,22 @@ Replace `HOSTNAME` with your robot's name (e.g. `nasavpns`).
 dts devel run -H HOSTNAME
 ```
 
+### Run the standalone lane follower
+
+From the repository root in a ROS environment, pass the short robot hostname without `.local`:
+
+```bash
+python3 code/simple_lane_follow.py --hostname myduckie
+```
+
+You can also set the hostname through the environment:
+
+```bash
+DUCKIE_HOSTNAME=myduckie python3 code/simple_lane_follow.py
+```
+
+`--hostname` takes precedence over `DUCKIE_HOSTNAME`. Omitting the flag with the variable unset or empty uses `nasavpns`. The script uses the selected name for the camera and wheel ROS topics, the kinematics YAML file, and the dashboard URL (`http://HOSTNAME.local:8765/`).
+
 ---
 
 ## Sending commands

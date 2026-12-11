@@ -9,12 +9,13 @@ Dashboard: http://HOSTNAME.local:8765/ (MJPEG stream, 6-panel OpenCV view)
 Note: requires -p 8765:8765 in docker run to expose the port.
 """
 
+import argparse
+import os
 import threading
 import time
 
 import cv2
 import numpy as np
-import os
 import yaml
 import rospy
 from sensor_msgs.msg import CompressedImage
@@ -27,8 +28,7 @@ except ImportError:
     FLASK_AVAILABLE = False
 
 # --- Robot ---
-HOSTNAME = "nasavpns"
-KIN_PATH = f"/data/config/calibrations/kinematics/{HOSTNAME}.yaml"
+DEFAULT_HOSTNAME = "nasavpns"
 
 # --- HSV thresholds ---
 YELLOW_LOW  = np.array([20,  100, 100])
@@ -64,15 +64,16 @@ _MORPH_KERNEL = np.ones((3, 3), np.uint8)
 
 
 class SimpleLaneFollower:
-    def __init__(self):
+    def __init__(self, hostname=DEFAULT_HOSTNAME):
+        self.hostname = hostname
         rospy.init_node('simple_lane_follow', anonymous=True)
         self.kin = self._load_kinematics()
 
         self.pub = rospy.Publisher(
-            f"/{HOSTNAME}/wheels_driver_node/wheels_cmd",
+            f"/{self.hostname}/wheels_driver_node/wheels_cmd",
             WheelsCmdStamped, queue_size=1)
         self.sub = rospy.Subscriber(
-            f"/{HOSTNAME}/camera_node/image/compressed",
+            f"/{self.hostname}/camera_node/image/compressed",
             CompressedImage, self._cb_image,
             queue_size=1, buff_size=2**24)
 
@@ -104,8 +105,9 @@ class SimpleLaneFollower:
     def _load_kinematics(self):
         defaults = {"gain": 1.0, "trim": 0.0, "baseline": 0.1,
                     "radius": 0.0318, "k": 27.0, "limit": 1.0}
-        if os.path.exists(KIN_PATH):
-            with open(KIN_PATH) as f:
+        kin_path = f"/data/config/calibrations/kinematics/{self.hostname}.yaml"
+        if os.path.exists(kin_path):
+            with open(kin_path) as f:
                 loaded = yaml.safe_load(f)
                 if isinstance(loaded, dict):
                     defaults.update(loaded)
@@ -411,7 +413,7 @@ class SimpleLaneFollower:
                 rospy.logwarn(f"Dashboard unavailable: {e}")
 
         threading.Thread(target=_run, daemon=True).start()
-        rospy.loginfo(f"Dashboard → http://{HOSTNAME}.local:{DASHBOARD_PORT}/")
+        rospy.loginfo(f"Dashboard → http://{self.hostname}.local:{DASHBOARD_PORT}/")
 
     # ------------------------------------------------------------------
     # ASCII telemetry
@@ -430,8 +432,15 @@ class SimpleLaneFollower:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run the standalone Duckiebot lane follower.")
+    parser.add_argument(
+        "--hostname", metavar="HOSTNAME",
+        default=os.environ.get("DUCKIE_HOSTNAME") or DEFAULT_HOSTNAME,
+        help=f"Robot hostname without .local (overrides DUCKIE_HOSTNAME, defaults to {DEFAULT_HOSTNAME})")
+    args = parser.parse_args(rospy.myargv()[1:])
+
     try:
-        node = SimpleLaneFollower()
+        node = SimpleLaneFollower(args.hostname)
         rospy.spin()
     except rospy.ROSInterruptException:
         pass
