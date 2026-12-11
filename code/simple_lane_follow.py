@@ -72,10 +72,6 @@ class SimpleLaneFollower:
         self.pub = rospy.Publisher(
             f"/{self.hostname}/wheels_driver_node/wheels_cmd",
             WheelsCmdStamped, queue_size=1)
-        self.sub = rospy.Subscriber(
-            f"/{self.hostname}/camera_node/image/compressed",
-            CompressedImage, self._cb_image,
-            queue_size=1, buff_size=2**24)
 
         # Line tracking state
         self.last_yellow_x      = None
@@ -90,6 +86,12 @@ class SimpleLaneFollower:
         self._frame_count = 0
         self._fps         = 0.0
         self._fps_ts      = time.time()
+
+        # ROS can deliver an image as soon as the subscriber is registered.
+        self.sub = rospy.Subscriber(
+            f"/{self.hostname}/camera_node/image/compressed",
+            CompressedImage, self._cb_image,
+            queue_size=1, buff_size=2**24)
 
         if FLASK_AVAILABLE:
             self._start_flask()

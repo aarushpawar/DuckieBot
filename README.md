@@ -1,6 +1,6 @@
-# DuckieBot Shape Driver
+# DuckieBot Lane Follower
 
-Drives a Duckiebot DB21J in geometric shapes (circle, rectangle, triangle) via ROS commands. Built on `dt-core`, runs fully containerized via Docker on the robot.
+Follows lane markings on a Duckiebot DB21J using the robot's camera. The default Docker launcher runs the ROS lane follower on the robot in a container built on `dt-core`.
 
 ---
 
@@ -50,6 +50,8 @@ Replace `HOSTNAME` with your robot's name (e.g. `nasavpns`).
 dts devel run -H HOSTNAME
 ```
 
+This runs `launchers/default.sh`, which starts `lane_follower_backup/lane_follower_node.launch` with `veh:="$VEHICLE_NAME"`. The node subscribes to `/{veh}/camera_node/image/compressed` and publishes velocity commands to `/{veh}/car_cmd_switch_node/cmd`. Lane following starts enabled.
+
 ### Run the standalone lane follower
 
 From the repository root in a ROS environment, pass the short robot hostname without `.local`:
@@ -68,21 +70,19 @@ DUCKIE_HOSTNAME=myduckie python3 code/simple_lane_follow.py
 
 ---
 
-## Sending commands
+## Enable or disable lane following over ROS
 
-Once the container is running, send shape commands via ROS topic from a separate WSL terminal:
+Once the default container is running, open the robot's ROS environment from a separate WSL terminal:
 
 ```bash
 dts start_gui_tools HOSTNAME
 ```
 
-Then inside that shell:
+Then publish `false` to disable lane following or `true` to enable it again:
 
 ```bash
-rostopic pub /HOSTNAME/shape_driver_node/command std_msgs/String "data: 'circle'"
-rostopic pub /HOSTNAME/shape_driver_node/command std_msgs/String "data: 'rectangle'"
-rostopic pub /HOSTNAME/shape_driver_node/command std_msgs/String "data: 'triangle'"
-rostopic pub /HOSTNAME/shape_driver_node/command std_msgs/String "data: 'stop'"
+rostopic pub -1 /HOSTNAME/lane_follower_node/enable std_msgs/Bool "data: false"
+rostopic pub -1 /HOSTNAME/lane_follower_node/enable std_msgs/Bool "data: true"
 ```
 
 ---

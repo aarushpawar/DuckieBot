@@ -128,6 +128,7 @@ Supports Windows + WSL2 (auto-prepends `wsl` to `dts` commands).
 - Plain `rospy` node, no DTROS lifecycle
 - Hostname precedence is `--hostname`, then a nonempty `DUCKIE_HOSTNAME`, then `nasavpns`. Use the short robot name without `.local`.
 - Subscribes to `/{HOSTNAME}/camera_node/image/compressed`
+- Initializes line-tracking state and dashboard fields, including the JPEG lock and FPS counters, before subscribing to the camera.
 - Publishes `WheelsCmdStamped` to `/{HOSTNAME}/wheels_driver_node/wheels_cmd` (manual kinematics)
 - Reads kinematics calibration from `/data/config/calibrations/kinematics/{HOSTNAME}.yaml`
 - Prints ASCII progress bar telemetry to console (no ROS logging)
