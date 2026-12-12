@@ -93,7 +93,7 @@ Supports Windows + WSL2 (auto-prepends `wsl` to `dts` commands).
 
 ### `packages/lane_follower_backup/` — vision-based lane follower (active default)
 
-- **Version**: `NODE_VERSION = "1.0.2"` in `lane_follower_node.py`
+- **Version**: `NODE_VERSION = "1.0.3"` in `lane_follower_node.py`
 - **Base class**: `DTROS` with `NodeType.CONTROL`
 - **Vision pipeline**:
   - Input: compressed image resized to 160×120
@@ -118,6 +118,7 @@ Supports Windows + WSL2 (auto-prepends `wsl` to `dts` commands).
   - `POST /start`, `POST /stop` → enable/disable lane following
   - `GET /debug_image.jpg` → latest annotated JPEG frame
   - `GET /debug_stream` → MJPEG stream
+- **Stop is authoritative**: every motion publish goes through `publish_cmd`, which checks `_lane_active` under `_active_lock` at publish time; `set_active(False)` (used by `/stop`, `cb_enable`, `on_shutdown`) flips the flag and publishes the final zero command under the same lock, so an in-flight image callback cannot emit motion afterwards. `on_shutdown` also unregisters the subscribers. Test: `tests/test_lane_follower_stop.py`.
 - **Threading**: three locks protect shared state across the ROS callback and Flask threads:
   - `_active_lock` — guards `_lane_active` (enable/disable flag); held by `cb_enable`, `/start`, `/stop`, and `/status`
   - `_stats_lock` — guards `_last_v/omega/state`, centroids, and FPS counters; all written together in one acquisition per frame

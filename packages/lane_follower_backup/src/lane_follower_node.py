@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-NODE_VERSION = "1.0.2"
+NODE_VERSION = "1.0.3"
 
 import os
 import time
@@ -103,11 +103,29 @@ class LaneFollowerNode(DTROS):
     # ------------------------------------------------------------------
 
     def publish_cmd(self, v, omega):
+        """Publish a motion command unless stopped. The flag is checked under
+        the same lock that set_active(False) takes, so a callback already in
+        flight when stop is requested cannot publish after the final zero."""
+        with self._active_lock:
+            if not self._lane_active and (v != 0 or omega != 0):
+                return False
+            self._publish_locked(v, omega)
+        return True
+
+    def _publish_locked(self, v, omega):
         msg = Twist2DStamped()
         msg.header.stamp = rospy.Time.now()
         msg.v = float(v)
         msg.omega = float(omega)
         self.pub_cmd.publish(msg)
+
+    def set_active(self, active):
+        """Single entry point for start/stop. Stopping flips the flag and
+        publishes the final zero-velocity command atomically."""
+        with self._active_lock:
+            self._lane_active = bool(active)
+            if not active:
+                self._publish_locked(0, 0)
 
     # ------------------------------------------------------------------
     # Vision helpers
@@ -201,10 +219,7 @@ class LaneFollowerNode(DTROS):
 
         v, omega, state = self.compute_cmd(y_ctr, w_ctr)
 
-        with self._active_lock:
-            active = self._lane_active
-        if active:
-            self.publish_cmd(v, omega)
+        self.publish_cmd(v, omega)
 
         # --- FPS tracking + stats update (single lock acquisition) ---
         now = time.time()
@@ -280,8 +295,7 @@ class LaneFollowerNode(DTROS):
     # ------------------------------------------------------------------
 
     def cb_enable(self, msg):
-        with self._active_lock:
-            self._lane_active = msg.data
+        self.set_active(msg.data)
         self.log(f"Lane following {'ENABLED' if msg.data else 'DISABLED'} via ROS topic")
 
     # ------------------------------------------------------------------
@@ -316,15 +330,12 @@ class LaneFollowerNode(DTROS):
 
         @app.route("/start", methods=["POST"])
         def start():
-            with node._active_lock:
-                node._lane_active = True
+            node.set_active(True)
             return jsonify({"ok": True, "active": True})
 
         @app.route("/stop", methods=["POST"])
         def stop():
-            with node._active_lock:
-                node._lane_active = False
-            node.publish_cmd(0, 0)
+            node.set_active(False)
             return jsonify({"ok": True, "active": False})
 
         @app.route("/debug_image.jpg")
@@ -363,7 +374,12 @@ class LaneFollowerNode(DTROS):
         self.log("Flask HTTP bridge running on :8765")
 
     def on_shutdown(self):
-        self.publish_cmd(0, 0)
+        self.set_active(False)
+        for sub in (self.sub_image, self.sub_enable):
+            try:
+                sub.unregister()  # cancel further callbacks
+            except Exception:
+                pass
         super(LaneFollowerNode, self).on_shutdown()
 
 
