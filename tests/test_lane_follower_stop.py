@@ -50,7 +50,6 @@ def test():
 
     # Race: stop requested while the callback is between compute and publish.
     n.set_active(True); sent.clear()
-    n._publish_locked_orig = n._publish_locked
     started, release = threading.Event(), threading.Event()
     def slow_cb():
         started.set(); release.wait(2)
